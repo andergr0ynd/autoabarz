@@ -1,11 +1,11 @@
 --[[
-    /abarz  /abscan  /abprice  /abchat
+    /abarz  /abscan  /abprice  /abchat  /abnet
     Без автообновления скрипта. Библиотеки скачиваются при необходимости.
 ]]
 
 script_name('ABarz')
 script_author('pechkin')
-script_version('1.9.10')
+script_version('1.9.11')
 script_description('Автобазар Arizona: цены, продажи, сделки, маркетплейс')
 require 'lib.moonloader'
 local bit = require 'bit'
@@ -28,11 +28,11 @@ local ok_cef, cefDlg = pcall(require, 'arizona-cef-dialogs')
 if not ok_cef then cefDlg = nil end
 local ok_ev, ev = pcall(require, 'samp.events')
 if not ok_ev then ok_ev, ev = pcall(require, 'lib.samp.events') end
-local ok_ntfy, ntfy = pcall(require, 'notifications')
+local ok_ntfy, ntfy = pcall(require, 'abarz-notifications')
 if not ok_ntfy then ntfy = nil end
 
 local new = imgui.new
-local noticeLogo = getWorkingDirectory() .. '\\images\\abarz-logo.png'
+local noticeLogo = getWorkingDirectory() .. '\\images\\abarz-logo-holiday.png'
 
 local function is_valid_utf8(s)
     if type(s) ~= 'string' then return false end
@@ -112,7 +112,8 @@ local function chat(msg, kind)
             if type(note) == 'table' then
                 note.title = 'AutoABarz'
                 note.icon_path = noticeLogo
-                note.icon_uv = {0.065, 0.25, 0.955, 0.69}
+                note.icon_uv = {0.04, 0.11, 0.97, 0.75}
+                note.theme = 'winter'
             end
             return
         end
@@ -2333,7 +2334,8 @@ local function notifyNewSale(kind, model, price, turbo)
             text = plain,
             title = 'AutoABarz',
             icon_path = noticeLogo,
-            icon_uv = {0.065, 0.25, 0.955, 0.69},
+            icon_uv = {0.04, 0.11, 0.97, 0.75},
+            theme = 'winter',
         })
         if ok then return end
     end
@@ -3509,7 +3511,7 @@ local function injectPassportPrice(model)
         avgLine = ('Средняя: %s (%s)'):format(fmtMoney(avg), avgName)
     end
     local lines = { avgLine }
-    local color = '#f3f3f3'
+    local color = '#d7ecff'
     if lot > 0 then
         lines[#lines + 1] = ('Лот: %s'):format(fmtMoney(lot))
         local vs = vsAvgInfo(lot, avg)
@@ -3527,7 +3529,7 @@ if(old) old.remove();
 var el=document.createElement('div');
 el.id=id;
 el.textContent=]] .. q .. [[;
-el.style.cssText='width:100%;margin-top:6px;padding:10px 14px 16px;text-align:center;font-size:15px;font-weight:600;color:]] .. color .. [[;letter-spacing:.02em;box-sizing:border-box;white-space:pre-line;';
+el.style.cssText='width:100%;margin-top:6px;padding:10px 14px 16px;text-align:center;font-size:15px;font-weight:600;color:]] .. color .. [[;letter-spacing:.02em;box-sizing:border-box;white-space:pre-line;border-top:1px solid rgba(168,204,242,.24);background:linear-gradient(180deg,rgba(17,35,59,.55),transparent);';
 var nodes=document.querySelectorAll('.dialog, [class*="document"], [class*="passport"]');
 var box=null;
 for(var i=0;i<nodes.length;i++){
@@ -4052,8 +4054,13 @@ local function httpRequestAsync(method, url, body, headers, callback, timeout)
                     source = (#b > 0) and ltn12_m.source.string(b) or nil,
                     sink = ltn12_m.sink.table(chunks),
                 })
+                local transportError=type(c)=='string' and not tonumber(c) and c or nil
                 c = tonumber(c) or 0
                 text = table.concat(chunks)
+                if c==0 then
+                    local reason=tostring(transportError or (type(one)=='string' and one) or 'no HTTP response')
+                    return {false,reason:gsub('%s+',' '):sub(1,140),0}
+                end
                 if text == '' and type(one) == 'string' then text = one end
                 if (c == 301 or c == 302 or c == 303 or c == 307 or c == 308) and type(rh) == 'table' then
                     local loc = rh.location or rh.Location
@@ -4080,9 +4087,6 @@ local function httpRequestAsync(method, url, body, headers, callback, timeout)
             if text == '' and type(rh) == 'table' then
                 local loc = rh.location or rh.Location
                 if loc and loc ~= '' then text = tostring(loc) end
-            end
-            if c == 0 and (one == 1 or one == true) then
-                c = 200
             end
             if c >= 200 and c < 300 then
                 return { true, text or '', c }
@@ -4177,7 +4181,7 @@ end
 ---------------------------------------------------------------------------
 -- Картинки машин (База) — всё через carImg.*, без новых local
 ---------------------------------------------------------------------------
-scanState.cloud={defaultUrl='https://abarz-api.andergr0ynd-59c.workers.dev',queue={},active=0,generation=0,nextRegister=0}
+scanState.cloud={defaultUrl='https://api-abarz.referenz.pics',queue={},active=0,generation=0,nextRegister=0}
 
 function scanState.cloud.validUrl(url)
     return type(url)=='string' and url:match('^https://[%w%.%-]+$') and not url:find('%.%.')
@@ -4193,7 +4197,29 @@ end
 function scanState.cloud.error(err,code)
     local ok,data=safeDecodeJson(tostring(err or ''))
     local detail=ok and data.error or tostring(err or 'Нет ответа')
-    return 'ABarz API: '..tostring(detail)..' ['..tostring(code or 0)..']'
+    if (tonumber(code) or 0)==0 then
+        return 'Нет соединения с ABarz API: '..tostring(detail)
+    end
+    return 'ABarz API: '..tostring(detail)..' ['..tostring(code)..']'
+end
+
+function scanState.cloud.checkConnection()
+    local c=scanState.cloud
+    if c.checking then chat('Проверка соединения уже идёт','info'); return end
+    if not c.url then chat('ABarz API не настроен','error'); return end
+    c.checking=true
+    chat('Проверяю соединение с ABarz API…','info')
+    httpRequestAsync('GET',c.url..'/health','',{['User-Agent']='ABarz/1.9'},function(body,err,code)
+        c.checking=false
+        local ok,data=safeDecodeJson(body or '')
+        if not err and tonumber(code)==200 and ok and type(data)=='table' and data.ok==true and data.service=='abarz' then
+            chat('ABarz API доступен. Соединение работает.','success')
+        else
+            local detail=c.error(err or (not ok and 'некорректный ответ API') or body,code)
+            chat(detail,'error')
+            print('ABarz connection check: '..detail)
+        end
+    end,12)
 end
 
 function scanState.cloud.load()
@@ -4209,7 +4235,10 @@ function scanState.cloud.load()
     c.generation=c.generation+1
     c.queue,c.active,c.nextRegister,c.registering,c.nextPollAt,c.lastPollAt={},0,0,false,0,0
     if not c.url then return end
-    f=io.open(DATA_DIR..'\\cloudflare-device.json','r')
+    local legacyPath=DATA_DIR..'\\cloudflare-device.json'
+    c.devicePath=c.url==c.defaultUrl and DATA_DIR..'\\abarz-api-device.json' or legacyPath
+    f=io.open(c.devicePath,'r')
+    if not f and c.devicePath~=legacyPath then f=io.open(legacyPath,'r') end
     if f then
         local ok,data=safeDecodeJson(f:read('*a')); f:close()
         if ok and data.apiUrl==c.url and type(data.token)=='string' and #data.token==64
@@ -4255,7 +4284,7 @@ function scanState.cloud.register()
             return
         end
         local device={apiUrl=c.url,deviceId=data.deviceId,token=data.token}
-        if not scanState.writeJsonFile(DATA_DIR..'\\cloudflare-device.json',device) then
+        if not scanState.writeJsonFile(c.devicePath,device) then
             c.errorText='Не удалось сохранить ключ ABarz API'
             c.nextRegister=os.time()+60; return
         end
@@ -4275,7 +4304,7 @@ function scanState.cloud.send(path,data,callback)
         if err then c.errorText=c.error(err,code) else c.errorText=nil end
         if tonumber(code)==401 then
             c.device=nil; c.nextRegister=os.time()+10
-            scanState.writeJsonFile(DATA_DIR..'\\cloudflare-device.json',{})
+            scanState.writeJsonFile(c.devicePath,{})
         end
         callback(body,err and c.errorText or nil,code)
     end,12)
@@ -5263,6 +5292,7 @@ function scanState.marketplace.bindView()
         m.peers,m.cursor=cached and cached.peers or {},cached and cached.cursor or nil
         m.pollBusy,m.nextPoll,m.pollBlockedUntil=false,0,0
         m.pollUrgent,m.lastPoll,m.pollFailures=true,cached and cached.lastPoll or nil,0
+        m.pollError=nil
         m.status=target and 'Подключение к каталогу' or 'Ожидание подключения'
         m.viewCtx=target
     end
@@ -6237,35 +6267,50 @@ function scanState.marketplace.poll()
         function(body,err,code)
             if generation~=m.viewGeneration or (m.viewCtx or m.ctx)~=ctx then return end
             m.pollBusy=false
-            m.nextPoll=m.now()+180
-            if err or not body or tonumber(code or 200)>=300 then
+            local now=m.now()
+            local function retry(detail,rateLimited)
                 m.pollFailures=math.min(5,(m.pollFailures or 0)+1)
-                m.pollBlockedUntil=m.now()+(tonumber(code)==429 and 120 or math.min(15,3*2^(m.pollFailures-1)))
-                m.status='Каталог временно недоступен. Показаны ещё активные объявления.'
+                local delay=rateLimited and 120 or math.min(15,3*2^(m.pollFailures-1))
+                m.pollBlockedUntil=now+delay
+                m.nextPoll=m.pollBlockedUntil
+                m.pollError=detail
+                m.status=detail
+            end
+            if err or not body or tonumber(code or 200)>=300 then
+                retry('Не удалось загрузить каталог. '..tostring(err or code or 'Нет ответа'),tonumber(code)==429)
                 return
             end
-            if #body>8000000 then m.status='Ответ каталога слишком большой'; return end
+            if #body>8000000 then
+                retry('Ответ каталога слишком большой')
+                return
+            end
             local oldPeers,oldCursor=m.peers,m.cursor
-            if scanState.cloud.url then m.peers={} end
-            local count=0
+            local snapshot=scanState.cloud.url~=nil
+            if snapshot then m.peers={} end
+            local count,accepted,rejected=0,0,0
             for line in body:gmatch('[^\r\n]+') do
                 count=count+1
                 if count>5000 then break end
                 local ok,event=false,nil
-                if #line<=(scanState.cloud.url and 64000 or 16000) then ok,event=safeDecodeJson(line) end
-                if ok and event.event=='message' and event.topic==ctx.topic and type(event.id)=='string'
-                    and event.id:match('^[%w_%-]+$') and #event.id<=100 then m.cursor=event.id end
-                local accepted=m.ingest(line,ctx)
-                if scanState.cloud.url and not accepted then
-                    m.peers,m.cursor=oldPeers,oldCursor
-                    m.pollFailures=(m.pollFailures or 0)+1
-                    m.nextPoll=m.now()+3
-                    m.status='Получен неполный каталог. Сохранены предыдущие объявления; повторяю загрузку.'
-                    return
+                if #line<=(snapshot and 64000 or 16000) then ok,event=safeDecodeJson(line) end
+                if m.ingest(line,ctx) then
+                    accepted=accepted+1
+                    if ok and type(event.id)=='string' and event.id:match('^[%w_%-]+$') and #event.id<=100 then
+                        m.cursor=event.id
+                    end
+                else
+                    rejected=rejected+1
                 end
             end
+            if snapshot and count>0 and accepted==0 then
+                m.peers,m.cursor=oldPeers,oldCursor
+                retry('Каталог прислал записи, которые не удалось прочитать. Повторяю загрузку.')
+                return
+            end
             m.pollFailures,m.pollBlockedUntil=0,0
-            m.lastPoll=m.now()
+            m.lastPoll=now
+            m.nextPoll=now+180
+            m.pollError=snapshot and rejected>0 and 'Часть записей каталога пропущена.' or nil
             m.status='Каталог обновлён'
             m.prune()
         end,12)
@@ -6626,6 +6671,12 @@ function scanState.scaledUi(raw, getScale)
             AddText=function(_,pos,color,text) return dl:AddText(vec(pos),color,text) end,
             AddQuadFilled=function(_,a,b,c,d,color)
                 return dl:AddQuadFilled(vec(a),vec(b),vec(c),vec(d),color)
+            end,
+            AddTriangleFilled=function(_,a,b,c,color)
+                return dl:AddTriangleFilled(vec(a),vec(b),vec(c),color)
+            end,
+            AddRectFilledMultiColor=function(_,a,b,topLeft,topRight,bottomRight,bottomLeft)
+                return dl:AddRectFilledMultiColor(vec(a),vec(b),topLeft,topRight,bottomRight,bottomLeft)
             end,
         }
     end
@@ -7050,7 +7101,9 @@ local filter = ''
 local page = 1
 local WIN_W, WIN_H, SIDEBAR = 1020, 680, 176
 local CHAT_W, CHAT_H = 380, 470
-local accentCol = { 0.36, 0.58, 1.0 }
+local normalAccent = { 0.36, 0.58, 1.0 }
+local winterAccent = { 0.55, 0.76, 0.93 }
+local accentCol = normalAccent
 local PAGES = {
     { id = 'base', title = 'Цены' },
     { id = 'marketplace', title = 'Маркетплейс' },
@@ -7073,6 +7126,8 @@ local function u32(r, g, b, a)
 end
 
 local function applyStyle()
+    local winter = scanState.holidayTheme ~= false
+    accentCol = winter and winterAccent or normalAccent
     local s = imgui.GetStyle()
     s.WindowRounding = 10
     s.ChildRounding = 8
@@ -7092,8 +7147,10 @@ local function applyStyle()
     local c = s.Colors
     c[imgui.Col.Text] = imgui.ImVec4(0.94, 0.95, 0.97, 1)
     c[imgui.Col.TextDisabled] = imgui.ImVec4(0.54, 0.57, 0.63, 1)
-    c[imgui.Col.WindowBg] = imgui.ImVec4(0.047, 0.055, 0.078, 0.97)
-    c[imgui.Col.ChildBg] = imgui.ImVec4(0.07, 0.08, 0.11, 0.55)
+    c[imgui.Col.WindowBg] = winter and imgui.ImVec4(0.038, 0.056, 0.089, 0.98)
+        or imgui.ImVec4(0.047, 0.055, 0.078, 0.97)
+    c[imgui.Col.ChildBg] = winter and imgui.ImVec4(0.062, 0.088, 0.129, 0.52)
+        or imgui.ImVec4(0.07, 0.08, 0.11, 0.55)
     c[imgui.Col.PopupBg] = imgui.ImVec4(0.09, 0.10, 0.13, 0.98)
     c[imgui.Col.Border] = imgui.ImVec4(1, 1, 1, 0.06)
     c[imgui.Col.FrameBg] = imgui.ImVec4(1, 1, 1, 0.05)
@@ -7136,8 +7193,13 @@ local function metric(label, value, width)
     imgui.EndChild()
 end
 
-local function navButton(label, selected, width)
-    if selected then
+local function navButton(label, selected, width, winterSidebar)
+    if selected and winterSidebar then
+        imgui.PushStyleColor(imgui.Col.Button, accentDim(0.17))
+        imgui.PushStyleColor(imgui.Col.ButtonHovered, accentDim(0.25))
+        imgui.PushStyleColor(imgui.Col.ButtonActive, accentDim(0.30))
+        imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.91, 0.95, 1, 1))
+    elseif selected then
         imgui.PushStyleColor(imgui.Col.Button, accent())
         imgui.PushStyleColor(imgui.Col.ButtonHovered, accent())
         imgui.PushStyleColor(imgui.Col.ButtonActive, accent())
@@ -7425,7 +7487,7 @@ local function drawMarketplaceContent()
     if imgui.SmallButton('Обновить каталог') then m.refresh() end
     if m.pollBusy or (not m.lastPoll and (m.pollFailures or 0)==0) then imgui.TextDisabled('Загружаю каталог выбранного сервера…') end
     if m.publishError then imgui.TextWrapped(m.publishError) end
-    if (m.pollFailures or 0)>0 then imgui.TextWrapped(m.status) end
+    if m.pollError then imgui.TextWrapped(m.pollError) end
     if not view then
         imgui.TextWrapped('Выберите сервер в списке или подключитесь к игре. Здесь будут объявления продавцов с ABarz.')
         return
@@ -7714,6 +7776,33 @@ local function drawBase()
 
 end
 
+local function drawScanGarland(width)
+    local dl = imgui.GetWindowDrawList()
+    local origin = imgui.GetCursorScreenPos()
+    local bulbs = math.max(3, math.floor(width / 17))
+    local stride = (width - 16) / (bulbs + 1)
+    local time = imgui.GetTime()
+    local sweep = time * 8 % (bulbs + 8) - 4
+    local wire = u32(0.54, 0.48, 0.36, 0.65)
+    local previous = imgui.ImVec2(origin.x + 8, origin.y + 5)
+    for i = 1, bulbs + 1 do
+        local x = origin.x + 8 + i * stride
+        local y = origin.y + 5 + math.sin(i / (bulbs + 1) * math.pi) * 4
+        local current = imgui.ImVec2(x, y)
+        dl:AddLine(previous, current, wire, 1.1)
+        previous = current
+        if i <= bulbs then
+            local glow = math.max(0, 1 - math.abs(i - sweep) / 4)
+            local r, g, b = 1, 0.75, 0.42
+            if i % 4 == 0 then r, g, b = 0.62, 0.83, 1 end
+            dl:AddLine(current, imgui.ImVec2(x, y + 4), wire, 1)
+            dl:AddCircleFilled(imgui.ImVec2(x, y + 6), 7, u32(r, g, b, glow * 0.16), 12)
+            dl:AddCircleFilled(imgui.ImVec2(x, y + 6), 2.8, u32(r, g, b, 0.26 + glow * 0.74), 12)
+        end
+    end
+    imgui.Dummy(imgui.ImVec2(width, 25))
+end
+
 local function drawScan()
     if scanState.isViceCity() then
         sectionTitle('Vice City')
@@ -7727,6 +7816,7 @@ local function drawScan()
         imgui.TextColored(accent(), 'Идёт сканирование — пожалуйста, подождите')
         imgui.TextDisabled(tostring(scanState.currentName or 'Получение списка транспорта'))
         imgui.TextDisabled('Примерное время: 5 минут. Результат сохраняется автоматически.')
+        drawScanGarland(math.min(440, imgui.GetContentRegionAvail().x))
         spaced(0, 12)
         if actionButton('Остановить', imgui.ImVec2(160,34)) then stopScan() end
     else
@@ -7986,9 +8076,9 @@ local PAGE_DRAW = {
 }
 
 scanState.forumUrl = 'https://www.blast.hk/threads/257682/#post-1695478'
-scanState.logoUrl = 'https://raw.githubusercontent.com/andergr0ynd/autoabarz/refs/heads/main/images/abarz-logo.png'
+scanState.logoUrl = 'https://raw.githubusercontent.com/andergr0ynd/autoabarz/refs/heads/main/images/abarz-logo-holiday.png'
 scanState.libraryFiles = {
-    {name='notifications.lua',marker='return notifications',minSize=1000,preserveExisting=true},
+    {name='abarz-notifications.lua',marker='return notifications',minSize=1000,preserveExisting=true},
     {name='arizona-cef-dialogs.lua',marker='return M',minSize=1000},
     {name='arizona-events/init.lua',marker='arizona-events.core',minSize=32},
     {name='arizona-events/subprocess.lua',marker='return subprocess',minSize=32},
@@ -8063,7 +8153,7 @@ function scanState.ensureLibraries(only)
     for _,entry in ipairs(scanState.libraryFiles) do
         if not only or only[entry.name] then
             local path=getWorkingDirectory()..'\\lib\\'..entry.name:gsub('/','\\')
-            local loaded=entry.name=='notifications.lua' and ntfy and type(ntfy.show)=='function' and type(ntfy.sale)=='function'
+            local loaded=entry.name=='abarz-notifications.lua' and ntfy and type(ntfy.show)=='function' and type(ntfy.sale)=='function'
             local present=loaded or scanState.libraryFileOk(path,entry)
             if not present and entry.preserveExisting and doesFileExist(path) then
                 scanState.libraryStatus('Не удалось загрузить '..entry.name..'. Проверьте её зависимости в moonloader.log.')
@@ -8088,7 +8178,7 @@ function scanState.ensureLibraries(only)
 end
 
 function scanState.ensureNotifications()
-    return scanState.ensureLibraries({['notifications.lua']=true})
+    return scanState.ensureLibraries({['abarz-notifications.lua']=true})
 end
 
 scanState.marketBridge={}
@@ -8187,7 +8277,7 @@ function scanState.loadArizonaEvents()
     ok_arz, arz = pcall(require, 'arizona-events')
     if not ok_arz then arz = nil end
 end
-scanState.logoPath = getWorkingDirectory() .. '\\images\\abarz-logo.png'
+scanState.logoPath = noticeLogo
 
 function scanState.logoIsPng(path)
     local f = io.open(path, 'rb')
@@ -8231,6 +8321,7 @@ end
 function scanState.fetchLogo()
     if scanState.logoBusy or scanState.logoFetched then return end
     scanState.logoFetched = true
+    if scanState.logoIsPng(scanState.logoPath) then return end
     scanState.logoBusy = true
     ensureDir(getWorkingDirectory() .. '\\images')
     local part = scanState.logoPath .. '.part'
@@ -8300,31 +8391,140 @@ function scanState.openForum()
     end
 end
 
+local function drawSnowflake(dl, x, y, radius, color)
+    for arm = 0, 5 do
+        local angle = arm * math.pi / 3
+        local dx, dy = math.cos(angle), math.sin(angle)
+        local tip = imgui.ImVec2(x + dx * radius, y + dy * radius)
+        dl:AddLine(imgui.ImVec2(x, y), tip, color, 0.9)
+        local twig = imgui.ImVec2(x + dx * radius * 0.62, y + dy * radius * 0.62)
+        for side = -1, 1, 2 do
+            local branch = angle + side * math.pi / 3
+            dl:AddLine(twig, imgui.ImVec2(twig.x + math.cos(branch) * radius * 0.30,
+                twig.y + math.sin(branch) * radius * 0.30), color, 0.8)
+        end
+    end
+end
+
+local function drawLogoSnow(dl, origin, height)
+    local time = imgui.GetTime()
+    for i = 1, 12 do
+        local progress = (time * (5 + i % 4) + i * 19) % (height + 8)
+        local x = 17 + (i * 43) % (SIDEBAR - 34) + math.sin(time * 0.7 + i) * 3
+        local fade = math.min(1, progress / 10, (height + 8 - progress) / 10)
+        local snow = u32(0.79, 0.93, 1, fade * (0.20 + 0.05 * (i % 5)))
+        dl:AddCircleFilled(imgui.ImVec2(origin.x + x, origin.y + 8 + progress), 0.8 + (i % 3) * 0.35, snow, 8)
+    end
+end
+
+local function drawWinterForest(dl, origin)
+    local function pos(x, y) return imgui.ImVec2(origin.x + x, origin.y + y) end
+    local horizon = WIN_H - 112
+    local function tree(x, height, width, tone)
+        local tip = horizon - height
+        for layer = 0, 2 do
+            local top = tip + layer * height * 0.23
+            local bottom = top + height * 0.54
+            local half = width * (0.32 + layer * 0.09)
+            dl:AddTriangleFilled(pos(x, top), pos(x - half, bottom), pos(x + half, bottom), tone)
+        end
+    end
+    tree(31, 44, 35, u32(0.14, 0.26, 0.37, 0.70))
+    tree(142, 56, 42, u32(0.16, 0.29, 0.39, 0.70))
+    tree(114, 39, 32, u32(0.19, 0.35, 0.46, 0.83))
+    tree(70, 71, 51, u32(0.22, 0.40, 0.50, 0.84))
+    local gold = u32(1, 0.78, 0.48, 0.84)
+    dl:AddCircleFilled(pos(70, horizon - 75), 7, u32(1, 0.72, 0.36, 0.07), 12)
+    dl:AddQuadFilled(pos(70, horizon - 80), pos(73, horizon - 75),
+        pos(70, horizon - 70), pos(67, horizon - 75), gold)
+    for _,light in ipairs({{65, 53}, {76, 45}, {63, 32}, {80, 24}, {69, 13}}) do
+        dl:AddCircleFilled(pos(light[1], horizon - light[2]), 1.25, gold, 8)
+    end
+    local snow = u32(0.55, 0.74, 0.90, 0.21)
+    local previous = pos(15, horizon + 1)
+    for x = 25, SIDEBAR - 15, 10 do
+        local current = pos(x, horizon + 2 + math.sin(x * 0.055) * 2.4)
+        dl:AddLine(previous, current, snow, 1.1)
+        previous = current
+    end
+    drawSnowflake(dl, origin.x + 127, origin.y + horizon - 66, 6, u32(0.72, 0.88, 1, 0.40))
+end
+
+local function drawHolidayHeader(width)
+    local dl = imgui.GetWindowDrawList()
+    local origin = imgui.GetWindowPos()
+    local function pos(x, y) return imgui.ImVec2(origin.x + x, origin.y + y) end
+    dl:AddRectFilledMultiColor(origin, pos(width, 48), u32(0.055, 0.083, 0.128),
+        u32(0.095, 0.125, 0.162), u32(0.064, 0.091, 0.126), u32(0.041, 0.060, 0.094))
+    dl:AddLine(pos(20, 47), pos(width - 16, 47), u32(0.58, 0.75, 0.91, 0.15))
+
+    local palette = {
+        {1, 0.78, 0.48}, {1, 0.86, 0.65},
+        {0.62, 0.83, 1}, {1, 0.67, 0.41},
+    }
+    local first = width - 367
+    local time = imgui.GetTime()
+    local previous = pos(first, 9)
+    local wire = u32(0.46, 0.43, 0.34, 0.68)
+    for i = 1, 14 do
+        local fraction = i / 14
+        local x = first + i * 21
+        local y = 8 + math.sin(fraction * math.pi) * 11
+        local current = pos(x, y)
+        dl:AddLine(previous, current, wire, 1.2)
+        previous = current
+        if i < 14 then
+            local color = palette[(i - 1) % #palette + 1]
+            local glow = 0.78 + 0.22 * math.sin(time * 1.35 + i * 0.9)
+            dl:AddLine(current, pos(x, y + 4), wire, 1.2)
+            dl:AddCircleFilled(pos(x, y + 6), 8, u32(color[1], color[2], color[3], 0.08 * glow), 12)
+            dl:AddCircleFilled(pos(x, y + 6), 5, u32(color[1], color[2], color[3], 0.17 * glow), 12)
+            dl:AddCircleFilled(pos(x, y + 6), 2.8, u32(color[1], color[2], color[3], glow), 12)
+            dl:AddCircleFilled(pos(x - 0.6, y + 5.3), 0.85, u32(1, 0.96, 0.86, 0.75 * glow), 8)
+        end
+    end
+end
+
 local function drawSidebar()
     imgui.BeginChild('##sidebar', imgui.ImVec2(SIDEBAR, WIN_H), false)
         local dl = imgui.GetWindowDrawList()
         local min = imgui.GetWindowPos()
         local max = imgui.ImVec2(min.x + SIDEBAR, min.y + WIN_H)
-        dl:AddRectFilled(min, max, u32(0.07, 0.08, 0.11, 1), 10)
-        dl:AddRectFilled(min, imgui.ImVec2(min.x + 4, max.y), imgui.ColorConvertFloat4ToU32(accent()), 2)
-        if not scanState.logoKick then
-            scanState.logoKick = true
-            scanState.loadLogoTex()
-            scanState.fetchLogo()
+        local winter = scanState.holidayTheme ~= false
+        if winter then
+            dl:AddRectFilledMultiColor(min, max, u32(0.072, 0.112, 0.167), u32(0.066, 0.104, 0.152),
+                u32(0.042, 0.065, 0.101), u32(0.048, 0.073, 0.112))
+            dl:AddLine(imgui.ImVec2(max.x - 1, min.y + 16), imgui.ImVec2(max.x - 1, max.y - 16),
+                u32(0.55, 0.75, 0.92, 0.12))
+        else
+            dl:AddRectFilled(min, max, u32(0.07, 0.08, 0.11, 1), 10)
+            dl:AddRectFilled(min, imgui.ImVec2(min.x + 4, max.y), imgui.ColorConvertFloat4ToU32(accent()), 2)
         end
+        scanState.loadLogoTex()
         local logoW = SIDEBAR - 20
         local logoH = math.floor(logoW * 9 / 16)
-        imgui.SetCursorPos(imgui.ImVec2(10, 10))
         if scanState.logoTex then
-            imgui.Image(scanState.logoTex, imgui.ImVec2(logoW, logoH))
+            imgui.SetCursorPos(imgui.ImVec2(10, 23))
+            imgui.Image(scanState.logoTex, imgui.ImVec2(logoW, 60),
+                imgui.ImVec2(0.04, 0.11), imgui.ImVec2(0.97, 0.75))
+        else
+            imgui.SetCursorPos(imgui.ImVec2(22, 38))
+            imgui.TextColored(accent(), 'ABarz')
         end
+        if winter then drawLogoSnow(dl, min, logoH) end
         imgui.SetCursorPos(imgui.ImVec2(14, 14 + logoH))
         imgui.TextDisabled('v' .. tostring(thisScript().version))
         imgui.SetCursorPosY(34 + logoH)
         for i, p in ipairs(PAGES) do
             imgui.SetCursorPosX(12)
-            if navButton(p.title, page == i, SIDEBAR - 24) then page = i end
+            if navButton(p.title, page == i, SIDEBAR - 24, winter) then page = i end
+            if winter and page == i then
+                local item = imgui.GetItemRectMin()
+                dl:AddRectFilled(imgui.ImVec2(item.x + 4, item.y + 8), imgui.ImVec2(item.x + 6, item.y + 24),
+                    u32(1, 0.76, 0.44, 0.95), 1)
+            end
         end
+        if winter then drawWinterForest(dl, min) end
         imgui.SetCursorPos(imgui.ImVec2(12, WIN_H - 80))
         imgui.SetWindowFontScale(0.86)
         if navButton('Тема на blast.hk', false, SIDEBAR - 24) then
@@ -8341,6 +8541,7 @@ end
 
 local function drawHeader()
     imgui.BeginChild('##header', imgui.ImVec2(WIN_W - SIDEBAR, 48), false)
+        if scanState.holidayTheme ~= false then drawHolidayHeader(WIN_W - SIDEBAR) end
         imgui.SetCursorPos(imgui.ImVec2(20, 14))
         imgui.Text(PAGES[page].title)
         imgui.SameLine(WIN_W - SIDEBAR - 48)
@@ -8369,7 +8570,10 @@ local function drawChatWindow(sw, sh)
         local dl = imgui.GetWindowDrawList()
         local min = imgui.GetWindowPos()
         local sz = imgui.GetWindowSize()
-        dl:AddRectFilled(min, imgui.ImVec2(min.x + 4, min.y + sz.y), imgui.ColorConvertFloat4ToU32(accent()), 2)
+        dl:AddRectFilledMultiColor(min, imgui.ImVec2(min.x + sz.x, min.y + 43),
+            u32(0.06, 0.09, 0.14), u32(0.10, 0.14, 0.19), u32(0.07, 0.10, 0.15), u32(0.043, 0.065, 0.10))
+        dl:AddLine(imgui.ImVec2(min.x + 14, min.y + 41), imgui.ImVec2(min.x + sz.x - 14, min.y + 41),
+            u32(0.57, 0.77, 0.94, 0.20))
 
         imgui.PushStyleColor(imgui.Col.Text, accent())
         imgui.Text('ABarz чат')
@@ -8462,14 +8666,14 @@ end
 
 local function drawScanNotice(sw, sh)
     local width = math.min(480, sw - 32)
-    local height = 112
+    local height = 118
     imgui.SetNextWindowPos(imgui.ImVec2(sw / 2, sh - 28), imgui.Cond.Always, imgui.ImVec2(0.5, 1))
     imgui.SetNextWindowSize(imgui.ImVec2(width, height), imgui.Cond.Always)
     imgui.PushStyleVarFloat(imgui.StyleVar.WindowRounding, 12)
     imgui.PushStyleVarFloat(imgui.StyleVar.WindowBorderSize, 1)
     imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(18, 14))
-    imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0.055, 0.07, 0.105, 0.97))
-    imgui.PushStyleColor(imgui.Col.Border, imgui.ImVec4(0.36, 0.58, 1, 0.35))
+    imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0.043, 0.068, 0.105, 0.98))
+    imgui.PushStyleColor(imgui.Col.Border, imgui.ImVec4(0.55, 0.76, 0.93, 0.24))
     local flags = bit.bor(imgui.WindowFlags.NoDecoration, imgui.WindowFlags.NoInputs,
         imgui.WindowFlags.NoMove, imgui.WindowFlags.NoSavedSettings,
         imgui.WindowFlags.NoFocusOnAppearing, imgui.WindowFlags.NoBringToFrontOnFocus)
@@ -8477,23 +8681,15 @@ local function drawScanNotice(sw, sh)
         local pos = imgui.GetWindowPos()
         local dl = imgui.GetWindowDrawList()
         local pulse = 0.65 + 0.35 * math.sin(os.clock() * 3)
-        dl:AddCircleFilled(imgui.ImVec2(pos.x + 21, pos.y + 23), 3.5,
-            imgui.ColorConvertFloat4ToU32(imgui.ImVec4(0.42, 0.68, 1, pulse)), 16)
+        drawSnowflake(dl, pos.x + 22, pos.y + 23, 6, u32(0.72, 0.88, 1, pulse))
         imgui.SetCursorPos(imgui.ImVec2(34, 14))
         imgui.TextColored(imgui.ImVec4(0.7, 0.83, 1, 1), 'Идёт сканирование')
         imgui.SetCursorPos(imgui.ImVec2(18, 40))
         imgui.Text('Пожалуйста, подождите.')
         imgui.SetCursorPos(imgui.ImVec2(18, 63))
         imgui.TextDisabled('Примерное время сканирования — 5 минут.')
-        local track = width - 36
-        local y = pos.y + height - 13
-        dl:AddRectFilled(imgui.ImVec2(pos.x + 18, y), imgui.ImVec2(pos.x + width - 18, y + 3),
-            imgui.ColorConvertFloat4ToU32(imgui.ImVec4(1, 1, 1, 0.08)), 2)
-        local bar = track * 0.28
-        local x = (os.clock() * 0.3 % 1) * (track + bar) - bar
-        dl:AddRectFilled(imgui.ImVec2(pos.x + 18 + math.max(0, x), y),
-            imgui.ImVec2(pos.x + 18 + math.min(track, x + bar), y + 3),
-            imgui.ColorConvertFloat4ToU32(imgui.ImVec4(0.36, 0.64, 1, 0.95)), 2)
+        imgui.SetCursorPos(imgui.ImVec2(18, 83))
+        drawScanGarland(width - 36)
     end
     imgui.End()
     imgui.PopStyleColor(2)
@@ -8604,7 +8800,7 @@ function scanState.syncMarket()
     forgetListed()
 end
 
-local CMDS = { 'abarz', 'abscan', 'abchat', 'abprice', 'carprice' }
+local CMDS = { 'abarz', 'abscan', 'abchat', 'abprice', 'carprice', 'abnet' }
 
 local function unregisterCmds()
     for _, name in ipairs(CMDS) do
@@ -8620,6 +8816,7 @@ function main()
     end
     while not isSampAvailable() do wait(0) end
     if scanState.ensureLibraries() then return end
+    pcall(scanState.fetchLogo)
     scanState.loadArizonaEvents()
     loadPrices()
     -- Restore own listings only after a quick reload in the same connected game process.
@@ -8649,7 +8846,7 @@ function main()
             default_duration = 8000,
         })
     else
-        chat('Библиотека notifications недоступна. Уведомления записываются в moonloader.log.', 'error')
+        chat('Библиотека abarz-notifications недоступна. Уведомления записываются в moonloader.log.', 'error')
     end
     if not ok_arz then
         chat('Нет arizona-events (lib) — CEF будет ограничен', 'warning')
@@ -8665,6 +8862,7 @@ function main()
     end)
     sampRegisterChatCommand('abprice', scanState.openPriceSearch)
     sampRegisterChatCommand('carprice', scanState.openPriceSearch)
+    sampRegisterChatCommand('abnet', scanState.cloud.checkConnection)
 
     while true do
         pcall(scanState.syncPrices)
