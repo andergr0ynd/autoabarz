@@ -5,7 +5,7 @@
 
 script_name('ABarz')
 script_author('pechkin')
-script_version('1.9.11')
+script_version('1.9.12')
 script_description('Автобазар Arizona: цены, продажи, сделки, маркетплейс')
 require 'lib.moonloader'
 local bit = require 'bit'
@@ -110,7 +110,7 @@ local function chat(msg, kind)
         local ok, note = pcall(ntfy.show, text, kind, kind == 'error' and 12000 or 8000)
         if ok then
             if type(note) == 'table' then
-                note.title = 'AutoABarz'
+                note.title = 'ABarz'
                 note.icon_path = noticeLogo
                 note.icon_uv = {0.04, 0.11, 0.97, 0.75}
                 note.theme = 'winter'
@@ -119,7 +119,7 @@ local function chat(msg, kind)
         end
     end
     -- Library failure must not crash a scan or put service messages back in game chat.
-    print('AutoABarz [' .. kind .. ']: ' .. text)
+    print('ABarz [' .. kind .. ']: ' .. text)
 end
 
 local function ensureDir(path)
@@ -147,7 +147,6 @@ end
 local DATA_DIR = getWorkingDirectory() .. '\\config\\abarz'
 local LEGACY_PRICES_FILE = DATA_DIR .. '\\prices.json'
 local DATA_FILE
-local LOGS_FILE = DATA_DIR .. '\\deals.json'
 local dealLogs = {}
 local knownPlates = {}
 local incomingChat = {}
@@ -159,29 +158,11 @@ local needSellSnapshot = false
 ensureDir(DATA_DIR)
 
 -- Превью машин в «База»: методы на таблице (не local function — лимит 200 locals).
--- Official images are cached separately from legacy wiki pictures.
 -- Optional custom pictures: config/abarz/cars/custom/<имя>.jpg|png.
 local carImg = {
-    dir = DATA_DIR .. '\\cars',
-    mapFile = DATA_DIR .. '\\vehicles.json',
-    officialDir = DATA_DIR .. '\\cars\\arizona',
     customDir = DATA_DIR .. '\\cars\\custom',
-    -- Arizona CDN: .../inventory/vehicles/512/{server_id}.png
-    cdn = {
-        'https://cdn.azresources.cloud/projects/arizona-rp/assets/images/inventory/vehicles/512/',
-        'https://reserve-cdn.azresources.cloud/projects/arizona-rp/assets/images/inventory/vehicles/512/',
-    },
-    byName = {},
-    mapReady = false,
-    mapLoading = false,
-    slots = {},
-    dl = nil,
-    activeName = nil,
-    pending = nil,
+    slots = {}, activeName = nil, tick = 0,
 }
-ensureDir(carImg.dir)
-ensureDir(carImg.officialDir)
-ensureDir(carImg.customDir)
 
 local waitPageMs = new.int(0)
 local notifyNewSales = new.bool(true)
@@ -204,13 +185,10 @@ local priceList = {}
 local selectedName = nil
 local scanState = {
     active = false,
-    index = 0,
     currentName = nil,
     dlg = nil,
     dlgSeq = 0,
     lastFinger = '',
-    forceDlg = false,
-    listUntil = 0,
     menuVk = 0x72,
     chatVk = 0x74,
     mouseVk = 0x12,
@@ -218,6 +196,72 @@ local scanState = {
     httpJobs = {},
     wantScan = false,
 }
+
+-- Session counters are independent of disk logging. Never serialize exception text or arguments.
+do
+    local diag={recent={},seen={},total=0,folder=DATA_DIR..'\\logs',failed={}}
+    scanState.diag=diag
+    local function append(file,line)
+        ensureDir(DATA_DIR);ensureDir(diag.folder)
+        local path=diag.folder..'\\'..file..'.log'
+        local f=assert(io.open(path,'ab'))
+        local size=f:seek('end')
+        if not size then f:close();return false end
+        if size+#line>524288 then
+            f:close()
+            if doesFileExist(path..'.1') and not os.remove(path..'.1') then return false end
+            if not os.rename(path,path..'.1') then return false end
+            f=assert(io.open(path,'ab'))
+        end
+        local wrote=f:write(line)
+        return f:close() and wrote~=nil
+    end
+    local function record(file,component,kind)
+        local now=os.time()
+        diag.total=diag.total+1
+        local key=component..'/'..kind
+        local item=diag.seen[key]
+        if not item then
+            item={key=key,component=component,kind=kind,count=0}
+            diag.seen[key]=item
+            if #diag.recent>=32 then diag.seen[table.remove(diag.recent).key]=nil end
+        else
+            for i,v in ipairs(diag.recent) do if v==item then table.remove(diag.recent,i);break end end
+        end
+        table.insert(diag.recent,1,item)
+        item.count=item.count+1
+        item.time=now
+        if item.last and now>=item.last and now-item.last<60 then return end
+        item.last=now
+        local line=('%s [%s] %s count=%d\r\n'):format(os.date('%Y-%m-%d %H:%M:%S',now),component,kind,item.count)
+        local ok,wrote=pcall(append,file,line)
+        if ok and wrote then diag.failed[file]=nil
+        elseif not diag.failed[file] then
+            diag.failed[file]=true
+            print('ABarz: cannot write '..file..'.log')
+        end
+    end
+    function diag.note(file,component,kind)
+        pcall(record,file,component,kind)
+    end
+    local function exception(file,component,err)
+        local msg=type(err)=='string' and err:sub(1,512) or ''
+        local line=msg:match('%.lua:(%d+):') or msg:match('%]:(%d+):')
+        local kind='Lua error'
+        for _,marker in ipairs({'attempt to index','attempt to call','attempt to compare','arithmetic','bad argument','invalid pattern','stack overflow','out of memory','attempt to concatenate'}) do
+            if msg:find(marker,1,true) then kind=marker;break end
+        end
+        if line then kind=kind..' (line '..line..')' end
+        record(file,component,kind)
+    end
+    local function checked(file,component,ok,...)
+        if not ok then pcall(exception,file,component,(...)) end
+        return ok,...
+    end
+    function diag.call(file,component,fn,...)
+        return checked(file,component,pcall(fn,...))
+    end
+end
 
 scanState.menuBindOn = new.bool(true)
 scanState.chatBindOn = new.bool(true)
@@ -349,9 +393,8 @@ function scanState.isViceCity()
 end
 
 function scanState.dealsPath()
-    local vice = scanState.marketProfile == 'vice'
-        or (not scanState.marketProfile and scanState.isViceCity())
-    return vice and (DATA_DIR .. '\\deals-vice-city.json') or LOGS_FILE
+    local profile=scanState.history.profile
+    return profile and profile.path
 end
 
 function scanState.listingSession()
@@ -436,27 +479,21 @@ local function ensureCar(name)
     return name, prices[name]
 end
 
+-- Sale counts weight daily means only when every day has a known count.
+function scanState.validSalesCount(value)
+    local n=tonumber(value)
+    if n and n>=0 and n<=9007199254740991 and n==math.floor(n) then return n end
+end
+
 local function avgFromDays(days)
-    if type(days) ~= 'table' or #days == 0 then return 0 end
-    local sum, n = 0, 0
-    for _, row in ipairs(days) do
-        local p = tonumber(row.price)
-        if p and p > 0 then
-            sum = sum + p
-            n = n + 1
-        end
-    end
-    if n == 0 then return 0 end
-    return math.floor(sum / n + 0.5)
+    return scanState.priceHistory(days).reference or 0
 end
 
 local function setDayPrice(name, dateStr, price, count)
     name = normalizeName(name)
     dateStr = tostring(dateStr or ''):gsub('^%s+', ''):gsub('%s+$', '')
     price = cleanPriceNum(price)
-    count = tonumber(count)
-    if count and (count ~= count or count < 0 or count >= math.huge) then count=nil end
-    if count then count=math.floor(count) end
+    count = scanState.validSalesCount(count)
     if name == '' or dateStr == '' or not price then return false end
 
     local _, info = ensureCar(name)
@@ -470,6 +507,8 @@ local function setDayPrice(name, dateStr, price, count)
     local changed = false
     for _, row in ipairs(info.days) do
         if tostring(row.date) == dateStr then
+            if row.imported then row.imported=nil;row.count=nil;changed=true end
+            if row.price~=price and not count then row.count=nil end
             if tonumber(row.price) ~= price then
                 row.price = price
                 changed = true
@@ -492,7 +531,7 @@ local function setDayPrice(name, dateStr, price, count)
     if info.price == 0 then info.price = price end
     info.updated = os.time()
     if changed then
-        scanState.pricesDirty = true
+        scanState.priceImport.revision=scanState.priceImport.revision+1; scanState.pricesDirty = true
         scanState.saveAt = os.clock() + 1.2
     end
     return true
@@ -521,7 +560,7 @@ local function setPrice(name, price)
         if info.price == 0 then info.price = price end
     end
     info.updated = os.time()
-    scanState.pricesDirty = true
+    scanState.priceImport.revision=scanState.priceImport.revision+1; scanState.pricesDirty = true
     scanState.saveAt = os.clock() + 1.2
     return true
 end
@@ -577,11 +616,12 @@ local function migrateEntry(name, v)
                         date = tostring(row.date or row.day or row.d or ''),
                         price = tonumber(row.price or row.avg or row.p or 0) or 0,
                         count = tonumber(row.count or row.sales or row.salesCount),
+                        imported = row.imported==true or nil,
                     }
                 end
             end
         end
-        local price = tonumber(v.price or v.avg or v.average) or avgFromDays(days)
+        local price = scanState.priceHistory(days).reference or tonumber(v.price or v.avg or v.average)
         prices[name] = { price = price or 0, days = days, updated = tonumber(v.updated) or os.time() }
     end
 end
@@ -603,6 +643,7 @@ function scanState.legacyPricesFor(server)
 end
 
 local function loadPrices(server)
+    scanState.priceImport.pending=nil
     server=server or scanState.pricesIdentity()
     prices = {}
     selectedName=nil
@@ -642,39 +683,7 @@ local function loadPrices(server)
     rebuildList()
 end
 
-local savePrices
-
--- один раз чистим старые "Firebird\t:CASH"
-local function cleanupCurrencyNames()
-    local changed = false
-    local fixed = {}
-    for name, info in pairs(prices) do
-        local good = normalizeName(name)
-        if good ~= '' then
-            if fixed[good] then
-                local dst = fixed[good]
-                dst.price = tonumber(info.price) or dst.price
-                if type(info.days) == 'table' then
-                    dst.days = dst.days or {}
-                    for _, row in ipairs(info.days) do
-                        dst.days[#dst.days + 1] = row
-                    end
-                end
-            else
-                info.days = info.days or {}
-                fixed[good] = info
-            end
-            if good ~= name then changed = true end
-        end
-    end
-    if changed then
-        prices = fixed
-        rebuildList()
-        savePrices()
-    end
-end
-
-savePrices = function()
+local function savePrices()
     if not DATA_FILE or not scanState.priceStore then return false end
     ensureDir(DATA_DIR)
     ensureDir(DATA_DIR..'\\prices')
@@ -682,7 +691,8 @@ savePrices = function()
     if ok then scanState.pricesDirty=false
     else
         scanState.saveAt=os.clock()+10
-        print('AutoABarz prices: '..tostring(err or 'ошибка сохранения'))
+        scanState.diag.note('scanner','prices.save','write failed')
+        print('ABarz prices: '..tostring(err or 'ошибка сохранения'))
     end
     return ok
 end
@@ -709,49 +719,6 @@ function scanState.syncPrices()
     return true
 end
 
-local function mergeImportedCar(name, info)
-    name = normalizeName(name)
-    if name == '' or type(info) ~= 'table' then return false end
-    local incomingDays = info.days
-    if type(incomingDays) ~= 'table' then incomingDays = {} end
-    if not prices[name] then
-        prices[name] = {
-            price = tonumber(info.price) or 0,
-            days = incomingDays,
-            updated = tonumber(info.updated) or os.time(),
-        }
-        return true
-    end
-    local dst = prices[name]
-    dst.days = dst.days or {}
-    local byDate = {}
-    for _, row in ipairs(dst.days) do
-        byDate[tostring(row.date)] = row
-    end
-    for _, row in ipairs(incomingDays) do
-        if type(row) == 'table' then
-            local date = tostring(row.date or '')
-            local price = tonumber(row.price) or 0
-            if date ~= '' and price > 0 then
-                if byDate[date] then
-                    byDate[date].price = price
-                    if row.count ~= nil then byDate[date].count=tonumber(row.count) end
-                else
-                    dst.days[#dst.days + 1] = { date = date, price = price, count=tonumber(row.count) }
-                    byDate[date] = dst.days[#dst.days]
-                end
-            end
-        end
-    end
-    local p = tonumber(info.price) or 0
-    if p > 0 then dst.price = p end
-    table.sort(dst.days, function(a, b)
-        return tostring(a.date or '') > tostring(b.date or '')
-    end)
-    dst.updated = os.time()
-    return true
-end
-
 local function buildShareJson()
     local pack = {}
     local n = 0
@@ -774,76 +741,140 @@ local function buildShareJson()
     return encodeJson({ abarz = 1, t = os.time(), n = n, p = pack, room=server and server.room }), n
 end
 
-local function importPricesFromText(raw)
-    raw = tostring(raw or ''):gsub('^\239\187\191', ''):gsub('^%s+', ''):gsub('%s+$', '')
-    if raw == '' then return 0, 'пусто' end
-    if raw:find('<html', 1, true) or raw:find('<HTML', 1, true) then
-        return 0, 'ссылка открылась как страница, не как база'
+-- Stage imports in independent tables. The current price store is never edited by preview.
+do
+    local imp={revision=0}
+    scanState.priceImport=imp
+    local function integer(value,min,max)
+        if type(value)=='string' and not value:match('^%d+$') then return nil end
+        local n=tonumber(value)
+        if n and n>=min and n<=max and n==math.floor(n) then return n end
     end
-    if raw:sub(1, 1) ~= '{' then
-        local a = raw:find('{', 1, true)
-        local b = raw:match('.*()}' )
-        if a and b and b > a then
-            raw = raw:sub(a, b)
+    local function merge(old,entry,today)
+        if type(entry)=='number' then entry={price=entry} end
+        if type(entry)~='table' then return nil,'invalid' end
+        local rows=entry.d or entry.days or {}
+        if type(rows)~='table' or #rows>MAX_DAYS then return nil,'invalid' end
+        for k in pairs(rows) do
+            if type(k)~='number' or k<1 or k>#rows or k%1~=0 then return nil,'invalid' end
         end
-    end
-    local ok, data = safeDecodeJson( raw)
-    if not ok or type(data) ~= 'table' then
-        return 0, 'не получилось прочитать базу'
-    end
-    local server=scanState.pricesIdentity()
-    if data.room and (not server or data.room~=server.room) then return 0,'база относится к другому серверу' end
-
-    local src = nil
-    if tonumber(data.abarz) == 1 and type(data.p) == 'table' then
-        src = {}
-        for name, row in pairs(data.p) do
-            if type(name) == 'string' and type(row) == 'table' then
-                local days = {}
-                local d = row.d or row.days
-                if type(d) == 'table' then
-                    for _, pair in ipairs(d) do
-                        if type(pair) == 'table' then
-                            days[#days + 1] = {
-                                date = tostring(pair[1] or pair.date or ''),
-                                price = tonumber(pair[2] or pair.price) or 0,
-                                count = tonumber(pair[3] or pair.count),
-                            }
-                        end
-                    end
-                end
-                src[name] = {
-                    price = tonumber(row.p or row.price) or 0,
-                    days = days,
-                    updated = tonumber(data.t) or os.time(),
-                }
+        local incoming={}
+        for i,row in ipairs(rows) do
+            if type(row)~='table' then return nil,'invalid' end
+            local date=row[1] or row.date
+            local price=integer(row[2] or row.price,1,9007199254740991)
+            local count=row[3]
+            if count==nil then count=row.count end
+            if count~=nil then
+                count=integer(count,0,9007199254740991)
+                if not count then return nil,'invalid' end
+            end
+            if type(date)~='string' or #date~=10 or not price then return nil,'invalid' end
+            incoming[i]={date=date,price=price,count=count}
+        end
+        local valid=scanState.priceHistory(incoming).points
+        if #valid~=#rows or (#valid>0 and valid[#valid].date>today) then return nil,'invalid' end
+        if #valid==0 then
+            local p=integer(entry.p or entry.price,1,9007199254740991)
+            if not p then return nil,'invalid' end
+            if old then return nil,'same' end
+            return {price=p,days={},updated=os.time()},0
+        end
+        local days,seen={},{}
+        if old then
+            if type(old.days)~='table' or #old.days==0 then return nil,'same' end
+            local localDays=scanState.priceHistory(old.days).points
+            if #localDays~=#old.days then return nil,'same' end
+            for _,row in ipairs(localDays) do seen[row.date]=true end
+            local useful=false
+            for _,row in ipairs(valid) do
+                if not seen[row.date] and (#localDays<MAX_DAYS or row.date>localDays[1].date) then useful=true;break end
+            end
+            if not useful then return nil,'same' end
+            for _,row in ipairs(old.days) do
+                days[#days+1]={date=imp.normalizeDate(row.date),price=row.price,count=row.count,imported=row.imported}
             end
         end
-    elseif type(data.prices) == 'table' then
-        src = data.prices
-    else
-        src = data
-    end
-    if type(src) ~= 'table' then return 0, 'в ссылке нет машин' end
-
-    local added = 0
-    for name, v in pairs(src) do
-        if type(name) == 'string'
-            and name ~= 'version' and name ~= 'saved_at' and name ~= 'abarz'
-            and name ~= 't' and name ~= 'n' and name ~= 'p' and name ~= 'prices'
-        then
-            if type(v) == 'number' then
-                v = { price = v, days = {}, updated = os.time() }
-            end
-            if type(v) == 'table' and mergeImportedCar(name, v) then
-                added = added + 1
+        local added={}
+        for _,row in ipairs(valid) do
+            if not seen[row.date] then
+                local day={date=row.date,price=row.price,count=row.count,imported=true}
+                days[#days+1]=day
+                added[day]=true
             end
         end
+        table.sort(days,function(a,b) return a.date>b.date end)
+        while #days>MAX_DAYS do table.remove(days) end
+        local n=0
+        for _,row in ipairs(days) do if added[row] then n=n+1 end end
+        if n==0 then return nil,'same' end
+        return {days=days,price=avgFromDays(days),updated=os.time()},n
     end
-    if added == 0 then return 0, 'в ссылке нет машин' end
-    rebuildList()
-    savePrices()
-    return added, nil
+    function imp.preview(raw)
+        if type(raw)~='string' or #raw>4000000 then return nil,'недопустимый размер базы' end
+        raw=raw:gsub('^\239\187\191','')
+        if not raw:match('^%s*{') then return nil,'ожидался JSON базы' end
+        local ok,data=safeDecodeJson(raw)
+        if not ok or type(data)~='table' then return nil,'не удалось прочитать базу' end
+        local store=scanState.priceStore
+        if not store or store.vice or not (data.room or data.server)
+            or (data.room and data.room~=store.room) or (data.server and data.server~=store.room) then
+            return nil,'сервер базы не указан или не совпадает'
+        end
+        local src=tonumber(data.abarz)==1 and data.p or data.prices
+        if type(src)~='table' then return nil,'неизвестный формат базы' end
+        local plan={store=store,revision=imp.revision,changes={},new=0,days=0,invalid=0,same=0}
+        local total,seen,today=0,{},os.date('%Y-%m-%d')
+        for rawName,entry in pairs(src) do
+            total=total+1
+            if total>5000 then return nil,'слишком много моделей' end
+            local name=type(rawName)=='string' and #rawName<=128 and not rawName:find('%c') and normalizeName(rawName)
+            if not name or name=='' or name:find('%%') then plan.invalid=plan.invalid+1
+            elseif seen[name] then return nil,'повтор названия модели'
+            else
+                seen[name]=true
+                local old=prices[name]
+                local car,n=merge(old,entry,today)
+                if car then
+                    plan.changes[#plan.changes+1]={name=name,old=old and old.price,car=car,days=n}
+                    plan.days=plan.days+n
+                    if not old then plan.new=plan.new+1 end
+                else plan[n]=plan[n]+1 end
+            end
+        end
+        if total==0 or total==plan.invalid then return nil,'нет корректных моделей' end
+        table.sort(plan.changes,function(a,b) return a.name<b.name end)
+        return plan
+    end
+    function imp.apply(plan)
+        local server=scanState.pricesIdentity()
+        if not plan or plan~=imp.pending or #plan.changes==0 or not server or server.vice
+            or plan.store~=scanState.priceStore or server.room~=plan.store.room or DATA_FILE~=plan.store.path
+            or plan.revision~=imp.revision or scanState.active or scanState.wantScan then
+            return false,'База или сервер изменились. Скачай базу заново после сканирования.'
+        end
+        ensureDir(DATA_DIR);ensureDir(DATA_DIR..'\\prices')
+        local merged={}
+        for k,v in pairs(prices) do merged[k]=v end
+        for _,change in ipairs(plan.changes) do merged[change.name]=change.car end
+        local function save(path,rows)
+            return scanState.writeJsonFile(path,{version=3,server=server.room,prices=rows,saved_at=os.time()})
+        end
+        if not save(DATA_FILE..'.before-import',prices) then
+            scanState.diag.note('scanner','import.backup','write failed')
+            return false,'Не удалось сохранить копию. Импорт отменён.'
+        end
+        if not save(DATA_FILE,merged) then
+            scanState.diag.note('scanner','import.save','write failed')
+            return false,'Ошибка записи. Изменения не применены.'
+        end
+        prices=merged
+        imp.pending=nil
+        imp.revision=imp.revision+1
+        scanState.pricesDirty=false
+        rebuildList()
+        return true,('Импортировано моделей: %d'):format(#plan.changes)
+    end
 end
 
 function scanState.writeJsonFile(path, value)
@@ -870,7 +901,69 @@ function scanState.writeJsonFile(path, value)
     return true
 end
 
+-- Local history: keep failed writes per file, including across profile switches.
+scanState.history = {pending={}, page=1, pageSize=30}
+function scanState.history.identity()
+    local server=scanState.pricesIdentity()
+    if not server then return nil end
+    local nick=pendingSell.localNick()
+    if not nick or nick=='' or #nick>48 then return nil end
+    return server.room..'/'..nick,server,nick
+end
+
+function scanState.history.makeProfile(key,server,nick)
+    -- Byte encoding keeps distinct nicknames distinct even on case-insensitive Windows volumes.
+    local function hex(c) return ('_%02x'):format(c:byte()) end
+    local room=server.room:gsub('[^a-z0-9%.%-]',hex)
+    local file=nick:gsub('.',function(c) return ('%02x'):format(c:byte()) end)
+    local root=DATA_DIR..'\\deals'
+    local dir=root..'\\server-'..room
+    ensureDir(DATA_DIR); ensureDir(root); ensureDir(dir)
+    return {key=key,room=server.room,nick=nick,vice=server.vice,path=dir..'\\player-'..file..'.json'}
+end
+
+function scanState.history.ready()
+    local h=scanState.history
+    return h.profile and not h.blocked and h.profile.key==h.identity()
+end
+
+function scanState.history.write(path, snapshot)
+    local h=scanState.history
+    local called,ok,err=pcall(scanState.writeJsonFile,path,snapshot)
+    if called and ok then
+        h.pending[path]=nil
+        return true
+    end
+    scanState.diag.note('deals','history.save','write failed')
+    local first=not h.pending[path]
+    h.pending[path]={data=snapshot,retryAt=os.clock()+10}
+    if first then chat('Не удалось сохранить сделки. Повтор через 10 с: '..tostring((called and err) or ok), 'error') end
+    return false
+end
+
+function scanState.history.retry()
+    local h=scanState.history
+    for path,job in pairs(h.pending) do
+        if os.clock()>=job.retryAt and h.write(path,job.data) then
+            chat('История сделок сохранена.', 'success')
+        end
+    end
+end
+
+function scanState.history.range(count)
+    local h=scanState.history
+    local pages=math.max(1,math.ceil(count/h.pageSize))
+    h.page=math.max(1,math.min(h.page,pages))
+    local top=count-(h.page-1)*h.pageSize
+    return top,math.max(1,top-h.pageSize+1),pages
+end
+
 local function saveDealLogs()
+    local h=scanState.history
+    local profile=h.profile
+    if not profile or h.blocked then return false end
+    local session=scanState.listingSession()
+    if session and h.identity()~=profile.key then session=nil end
     ensureDir(DATA_DIR)
     local listed = {}
     for i = 1, #(pendingSell.lots or {}) do
@@ -897,13 +990,8 @@ local function saveDealLogs()
     for _, entry in ipairs(pendingSell.confirmations) do
         if entry.state == 'waiting' or entry.state == 'unresolved' then unresolved[#unresolved+1] = entry end
     end
-    local ok,err=scanState.writeJsonFile(scanState.dealsPath(),{version=4,deals=dealLogs,listed=listed,unresolved=unresolved,
-        listed_session=scanState.listingSession(),saved_at=os.time()})
-    if not ok and not pendingSell.saveErrorNotified then
-        chat('Не удалось сохранить сделки: '..tostring(err or 'ошибка записи'), 'error')
-    end
-    pendingSell.saveErrorNotified=not ok
-    return ok
+    return scanState.history.write(profile.path,{version=5,room=profile.room,nick=profile.nick,deals=dealLogs,listed=listed,unresolved=unresolved,
+        listed_session=session,saved_at=os.time()})
 end
 
 -- Arizona снимает лоты с АБ при кике/дисконнекте/переподключении.
@@ -953,28 +1041,31 @@ local function ingestListedRow(row,verifiedSession)
     end
 end
 
-local function loadDealLogs(keepListed)
-    dealLogs = {}
-    pendingSell.lots = {}
-    pendingSell.confirmations = {}
-    local data
-    local logsPath = scanState.dealsPath()
-    for _,path in ipairs({logsPath,logsPath..'.tmp',logsPath..'.bak'}) do
-        local f=io.open(path,'rb')
+function scanState.history.read(path,profile)
+    local pending=scanState.history.pending[path]
+    if pending then return pending.data end
+    local invalid=false
+    for _,name in ipairs({path,path..'.tmp',path..'.bak'}) do
+        local f=io.open(name,'rb')
         if f then
             local raw=f:read('*a'); f:close()
-            local ok,decoded=safeDecodeJson(raw)
-            if ok and type(decoded)=='table' then data=decoded; break end
-        end
+            local ok,data=safeDecodeJson(raw)
+            if ok and type(data)=='table' then
+                if profile and data.room==profile.room and data.nick==profile.nick and type(data.deals)=='table' then return data end
+            end
+            invalid=true
+        elseif doesFileExist(name) then invalid=true end
     end
-    if not data then return end
-    local sessionRestore=keepListed=='session'
-    if sessionRestore then keepListed=scanState.sameListingSession(data.listed_session) end
+    return nil,invalid
+end
+
+function scanState.history.rows(data)
+    local rows={}
     local src = data.deals or data
     if type(src) == 'table' then
         for _, row in ipairs(src) do
             if type(row) == 'table' then
-                dealLogs[#dealLogs + 1] = {
+                rows[#rows + 1] = {
                     id = row.id,
                     action = tostring(row.action or 'buy'),
                     model = tostring(row.model or 'Транспорт'),
@@ -985,6 +1076,18 @@ local function loadDealLogs(keepListed)
             end
         end
     end
+    return rows
+end
+
+local function loadDealLogs(keepListed)
+    local h=scanState.history
+    local data,bad=h.read(scanState.dealsPath(),h.profile)
+    h.blocked=bad
+    if bad then scanState.diag.note('deals','history.load','invalid file');chat('Файл сделок не читается. Запись отключена для защиты истории.', 'error') end
+    if not data then return end
+    local sessionRestore=keepListed=='session'
+    if sessionRestore then keepListed=scanState.sameListingSession(data.listed_session) end
+    dealLogs=h.rows(data)
     pendingSell.confirmations = {}
     for _, entry in ipairs(type(data.unresolved) == 'table' and data.unresolved or {}) do
         if type(entry) == 'table' and (entry.action == 'buy' or entry.action == 'sell') then
@@ -1101,6 +1204,8 @@ local function normalizeDate(s)
     return s
 end
 
+scanState.priceImport.normalizeDate=normalizeDate
+
 function scanState.priceHistory(days)
     local byDate, points = {}, {}
     for _, row in ipairs(type(days) == 'table' and days or {}) do
@@ -1112,14 +1217,13 @@ function scanState.priceHistory(days)
             local limit = month and ({31,28,31,30,31,30,31,31,30,31,30,31})[month]
             if month == 2 and year and (year%400 == 0 or (year%4 == 0 and year%100 ~= 0)) then limit=29 end
             if year and year >= 1970 and limit and day >= 1 and day <= limit and price and not byDate[date] then
-                local count=tonumber(row.count)
-                if count and (count ~= count or count<0 or count>=math.huge) then count=nil end
+                local count=scanState.validSalesCount(row.count)
                 local y=year-(month<=2 and 1 or 0)
                 local era=math.floor(y/400)
                 local yoe=y-era*400
                 local doy=math.floor((153*(month+(month>2 and -3 or 9))+2)/5)+day-1
                 local ordinal=era*146097+yoe*365+math.floor(yoe/4)-math.floor(yoe/100)+doy
-                local point = {date=date,price=price,count=count and math.floor(count),ordinal=ordinal}
+                local point = {date=date,price=price,count=count,ordinal=ordinal}
                 byDate[date]=point
                 points[#points+1]=point
             end
@@ -1128,13 +1232,29 @@ function scanState.priceHistory(days)
     table.sort(points,function(a,b) return a.date < b.date end)
     while #points > MAX_DAYS do table.remove(points,1) end
     local result={points=points,sales=0,countDays=0}
-    for _, point in ipairs(points) do
-        if point.count ~= nil then result.sales=result.sales+point.count; result.countDays=result.countDays+1 end
+    local sum,turnover,sorted=0,0,{}
+    for i,point in ipairs(points) do
+        sorted[i]=point.price
+        sum=sum+point.price
+        if point.count~=nil then
+            result.sales=result.sales+point.count
+            result.countDays=result.countDays+1
+            turnover=turnover+point.price*point.count
+        end
         result.min=math.min(result.min or point.price,point.price)
         result.max=math.max(result.max or point.price,point.price)
     end
     if #points > 0 then
-        result.delta=points[#points].price-points[1].price
+        local n=#points
+        result.daily=math.floor(sum/n+0.5)
+        if result.countDays==n and result.sales>0 then
+            result.weighted=math.floor(turnover/result.sales+0.5)
+        end
+        result.reference=result.weighted or result.daily
+        table.sort(sorted)
+        local middle=math.floor((n+1)/2)
+        result.median=n%2==1 and sorted[middle] or math.floor((sorted[middle]+sorted[middle+1])/2+0.5)
+        result.delta=points[n].price-points[1].price
         result.percent=result.delta/points[1].price*100
     end
     return result
@@ -1377,7 +1497,7 @@ end
 -- Не матчить «похожие» окна (угон и т.п.) по :CASH: / пагинации.
 -- CEF: arizona-cef-dialogs (RPC 61) + arizona-events.
 ---------------------------------------------------------------------------
-local function classifyDialog(id, title, text)
+local function classifyDialog(title, text)
     title = stripColors(ensure_utf8(tostring(title or ''))):gsub('^%s+', '')
     text = ensure_utf8(tostring(text or ''))
     if title:find('Средняя цена автомобилей', 1, true) == 1 then return 'list' end
@@ -1452,9 +1572,7 @@ local function parseListDialog(text, style)
         end
         local row = {
             idx = listitem,
-            line = lineIdx,
             kind = kind or 'other',
-            raw = plain,
             name = name,
             price = price,
         }
@@ -1489,18 +1607,13 @@ local function parseDaysDialog(title, text)
 end
 
 local function ingestDialog(id, style, title, btn1, btn2, text)
-    local kind = classifyDialog(id, title, text)
+    local kind = classifyDialog(title, text)
     local finger = table.concat({tostring(id),tostring(style),tostring(title),tostring(text)}, '\1')
-    if finger == (scanState.lastFinger or '') then
-        if kind == 'list' then scanState.listUntil = os.clock() + 4 end
-        return scanState.dlg
-    end
-    scanState.forceDlg = false
+    if finger == scanState.lastFinger then return end
     scanState.lastFinger = finger
 
     local cars, nextIdx, prevIdx
     if kind == 'list' then
-        scanState.listUntil = os.clock() + 4
         cars, nextIdx, prevIdx = parseListDialog(text, style)
         for _, row in ipairs(cars) do
             setPrice(row.name, row.price)
@@ -1528,7 +1641,6 @@ local function ingestDialog(id, style, title, btn1, btn2, text)
     if not scanState.active then
         rebuildList()
     end
-    return scanState.dlg
 end
 
 local function dialogResponse(dialogId, button, listitem, input)
@@ -1536,7 +1648,6 @@ local function dialogResponse(dialogId, button, listitem, input)
     button = tonumber(button) or 1
     listitem = tonumber(listitem) or -1
     input = tostring(input or '')
-    scanState.forceDlg = true
     pcall(function()
         if sampSendDialogResponse then
             sampSendDialogResponse(dialogId, button, listitem, input)
@@ -1572,7 +1683,7 @@ local function drainScanDialogs()
         local title = cefDlg.GetTitle() or ''
         local text = cefDlg.GetDialogText() or ''
         if title == '' and text == '' then return end
-        local kind = classifyDialog(id, title, text)
+        local kind = classifyDialog(title, text)
         if kind == 'list' or kind == 'days' then
             (scanState.consumeDialog or ingestDialog)(id, cefDlg.GetStyle(), title, cefDlg.GetButton1(), cefDlg.GetButton2(), text)
         end
@@ -1615,7 +1726,6 @@ local function backToList(timeoutMs)
     local daysId = (scanState.dlg and scanState.dlg.id > 0) and scanState.dlg.id or DIALOG_DAYS_ID
     local startSeq = scanState.dlgSeq or 0
 
-    scanState.forceDlg = true
     if ok_cef and cefDlg then
         pcall(cefDlg.CloseWithButton, 1)
         if waitForDialog('list', timeoutMs, startSeq) then return true end
@@ -1623,7 +1733,6 @@ local function backToList(timeoutMs)
         if not scanState.active then return false end
         startSeq = scanState.dlgSeq or 0
     end
-    scanState.forceDlg = true
     if sampCloseCurrentDialogWithButton then
         pcall(sampCloseCurrentDialogWithButton, 1)
         if waitForDialog('list', timeoutMs, startSeq) then return true end
@@ -1713,7 +1822,7 @@ local function carHasToday(name)
     if not (info and type(info.days) == 'table') then return false end
     local today = os.date('%Y-%m-%d')
     for i = 1, #info.days do
-        if normalizeDate(info.days[i].date or '') == today and info.days[i].count ~= nil then
+        if normalizeDate(info.days[i].date or '') == today and not info.days[i].imported and info.days[i].count ~= nil then
             return true
         end
     end
@@ -1739,116 +1848,119 @@ local function startScan()
     end
 
     scanState.active = true
-    scanState.stopped = false
-    scanState.index = 0
     scanState.currentName = nil
 
     scanState.scanEpoch=(scanState.scanEpoch or 0)+1
     local epoch=scanState.scanEpoch
     lua_thread.create(function()
-        local function current() return scanState.scanEpoch==epoch end
-        local page = 0
-        local seenPages = {}
+        local function runScan()
+            local function current() return scanState.scanEpoch==epoch end
+            local page = 0
+            local seenPages = {}
 
-        while current() and scanState.active and page < MAX_PAGES_SAFETY do
-            local list = scanState.dlg
-            if not list or list.kind ~= 'list' then
-                list = waitForDialog('list', 4000, scanState.dlgSeq or 0)
-            end
-            if not current() then return end
-            if not list or list.kind ~= 'list' then
-                chat('Нет списка — стоп', 'error')
-                break
-            end
-
-            -- снимок страницы сразу (пока диалог не сменился)
-            local pageCars = {}
-            for i, c in ipairs(list.cars or {}) do
-                pageCars[i] = { idx = c.idx, name = c.name, price = c.price }
-            end
-            local listId = (list.id and list.id > 0) and list.id or DIALOG_LIST_ID
-            local nextIdx = list.nextIdx or 2
-            local prevIdx = list.prevIdx or 1
-            local pageKey = scanState.scanPageKey(pageCars)
-            page = page + 1
-            scanState.index = page
-
-            if pageKey~='' and seenPages[pageKey] then
-                break
-            end
-            if pageKey~='' then seenPages[pageKey] = true end
-
-            if #pageCars == 0 then
-                break
-            end
-
-            for _, car in ipairs(pageCars) do
+            while current() and scanState.active and page < MAX_PAGES_SAFETY do
+                local list = scanState.dlg
+                if not list or list.kind ~= 'list' then
+                    list = waitForDialog('list', 4000, scanState.dlgSeq or 0)
+                end
                 if not current() then return end
-                if not scanState.active then break end
-                scanState.currentName = car.name
-                if not carHasToday(car.name) then
-                    if scanState.dlg and scanState.dlg.kind == 'days' then
-                        if not backToList(500) then
-                            chat('Не могу нажать Назад — стоп.', 'error')
-                            scanState.active = false
+                if not list or list.kind ~= 'list' then
+                    chat('Нет списка — стоп', 'error')
+                    break
+                end
+
+                -- снимок страницы сразу (пока диалог не сменился)
+                local pageCars = {}
+                for i, c in ipairs(list.cars or {}) do
+                    pageCars[i] = { idx = c.idx, name = c.name, price = c.price }
+                end
+                local listId = (list.id and list.id > 0) and list.id or DIALOG_LIST_ID
+                local nextIdx = list.nextIdx or 2
+                local prevIdx = list.prevIdx or 1
+                local pageKey = scanState.scanPageKey(pageCars)
+                page = page + 1
+
+                if pageKey~='' and seenPages[pageKey] then
+                    break
+                end
+                if pageKey~='' then seenPages[pageKey] = true end
+
+                if #pageCars == 0 then
+                    break
+                end
+
+                for _, car in ipairs(pageCars) do
+                    if not current() then return end
+                    if not scanState.active then break end
+                    scanState.currentName = car.name
+                    if not carHasToday(car.name) then
+                        if scanState.dlg and scanState.dlg.kind == 'days' then
+                            if not backToList(500) then
+                                chat('Не могу нажать Назад — стоп.', 'error')
+                                scanState.active = false
+                                break
+                            end
+                        end
+                        if not (scanState.dlg and scanState.dlg.kind == 'list') then
+                            waitForDialog('list', 500, 0)
+                        end
+                        if not (scanState.dlg and scanState.dlg.kind == 'list') then
                             break
                         end
-                    end
-                    if not (scanState.dlg and scanState.dlg.kind == 'list') then
-                        waitForDialog('list', 500, 0)
-                    end
-                    if not (scanState.dlg and scanState.dlg.kind == 'list') then
-                        break
-                    end
-                    listId = scanState.dlg.id > 0 and scanState.dlg.id or listId
-                    nextIdx = scanState.dlg.nextIdx or nextIdx
-                    prevIdx = scanState.dlg.prevIdx or 1
+                        listId = scanState.dlg.id > 0 and scanState.dlg.id or listId
+                        nextIdx = scanState.dlg.nextIdx or nextIdx
+                        prevIdx = scanState.dlg.prevIdx or 1
 
-                    local daysDlg = openCarDays(listId, car, nextIdx, prevIdx)
-                    if not current() then return end
-                    if daysDlg then
-                        if not backToList(500) then
-                            chat('Назад из дней не сработал. Стоп.', 'error')
-                            scanState.active = false
-                            break
+                        local daysDlg = openCarDays(listId, car, nextIdx, prevIdx)
+                        if not current() then return end
+                        if daysDlg then
+                            if not backToList(500) then
+                                chat('Назад из дней не сработал. Стоп.', 'error')
+                                scanState.active = false
+                                break
+                            end
                         end
                     end
                 end
+
+                if not scanState.active then break end
+
+                if scanState.dlg and scanState.dlg.kind == 'days' then
+                    backToList(500)
+                end
+                if not (scanState.dlg and scanState.dlg.kind == 'list') then
+                    waitForDialog('list', 500, 0)
+                end
+                if not (scanState.dlg and scanState.dlg.kind == 'list') then
+                    break
+                end
+
+                listId = scanState.dlg.id > 0 and scanState.dlg.id or listId
+                nextIdx = scanState.dlg.nextIdx
+                if nextIdx==nil then break end
+                local nxt = goNextPage(listId, nextIdx, pageKey)
+                if not nxt then
+                    if scanState.active then chat('Следующая страница не получена. Уже считанные цены сохранены; скан можно повторить.','warning') end
+                    break
+                end
             end
 
-            if not scanState.active then break end
-
-            if scanState.dlg and scanState.dlg.kind == 'days' then
-                backToList(500)
-            end
-            if not (scanState.dlg and scanState.dlg.kind == 'list') then
-                waitForDialog('list', 500, 0)
-            end
-            if not (scanState.dlg and scanState.dlg.kind == 'list') then
-                break
-            end
-
-            listId = scanState.dlg.id > 0 and scanState.dlg.id or listId
-            nextIdx = scanState.dlg.nextIdx
-            if nextIdx==nil then break end
-            local nxt = goNextPage(listId, nextIdx, pageKey)
-            if not nxt then
-                if scanState.active then chat('Следующая страница не получена. Уже считанные цены сохранены; скан можно повторить.','warning') end
-                break
-            end
+            if not current() then return end
+            scanState.active = false
+            rebuildList()
+            savePrices()
         end
-
-        if not current() then return end
-        scanState.active = false
-        rebuildList()
-        savePrices()
+        local ok=scanState.diag.call('scanner','scan.run',runScan)
+        if not ok and scanState.scanEpoch==epoch then
+            scanState.active=false
+            chat('Сканирование остановлено из-за ошибки. Подробности в /abdebug.', 'error')
+        end
     end)
 end
 
 local function stopScan()
     if not scanState.active then return end
     scanState.active = false
-    scanState.stopped = true
     rebuildList()
     savePrices()
 end
@@ -1874,7 +1986,7 @@ local function priceMenuOpen()
     if scanState.currentDialog then return scanState.currentDialog.kind == 'list' end
     if ok_cef and cefDlg then
         local ok, kind = pcall(function()
-            return classifyDialog(cefDlg.GetId(), cefDlg.GetTitle(), cefDlg.GetDialogText())
+            return classifyDialog(cefDlg.GetTitle(), cefDlg.GetDialogText())
         end)
         return ok and kind == 'list'
     end
@@ -2124,7 +2236,7 @@ function scanState.mark.clean(text)
     text = repair_mojibake(ensure_utf8(text))
     text = text:gsub('\r\n', '\n'):gsub('\r', '')
     text = text:gsub('~[nN]~', '\n')
-    text = text:gsub('~[%a]~', '')
+    text = text:gsub('~[%a]~', ''):gsub('\194\160',' '):gsub('\\n','\n')
     return text
 end
 
@@ -2163,7 +2275,8 @@ function scanState.mark.validModel(name)
 end
 
 function scanState.mark.ownerOf(text)
-    local owner = scanState.mark.clean(text):match('Владелец:%s*([^\r\n]+)')
+    local clean=scanState.mark.clean(text)
+    local owner = clean:match('Владелец%s*:%s*([^\r\n]+)') or clean:match('Продавец%s*:%s*([^\r\n]+)')
     if owner then return normalizeName(owner:gsub('^%[%d+%]%s*', '')) end
 end
 
@@ -2182,6 +2295,14 @@ function scanState.mark.parseVice(text)
     }
 end
 
+function scanState.mark.labeledPrice(text)
+    for line in text:gmatch('[^\n]+') do
+        local amount=line:match('^%s*Цена%s*:%s*(.+)$') or line:match('^%s*Цена продажи%s*:%s*(.+)$')
+            or line:match('^%s*Стоимость%s*:%s*(.+)$')
+        if amount then return parsePlatePrice(amount) end
+    end
+end
+
 function scanState.mark.parseShort(text)
     text = scanState.mark.clean(text)
     if text:match('^%s*Автомобиль №') then return scanState.mark.parseVice(text) end
@@ -2197,9 +2318,12 @@ function scanState.mark.parseShort(text)
     local index = lines[1] == 'Продажа транспорта' and 2 or 1
     local model = lines[index]
     if not scanState.mark.validModel(model) then return nil end
+    local explicit=scanState.mark.labeledPrice(text)
+    if explicit and explicit>0 then return 'sale',normalizeName(model),explicit,scanState.mark.turboOf(text) end
     for i=index+1,math.min(#lines,index+3) do
         local line = lines[i]
-        if line:find('Владел',1,true) or line:lower():find('id:',1,true) then return nil end
+        if line:find('Владел',1,true) or line:find('Продавец',1,true) or line:find('Пробег',1,true)
+            or line:find('км',1,true) or line:lower():find('id:',1,true) then return nil end
         if line:lower() ~= 'twin turbo' and line:lower() ~= 'twinturbo' then
             local price = parsePlatePrice(line)
             if price and price >= 5001 then
@@ -2254,7 +2378,11 @@ local function parseSalePlate(text)
     if not model or not scanState.mark.validModel(model) then return nil end
     model = normalizeName(model)
     if model == '' or not priceStr then return nil end
-    local price = parsePlatePrice(priceStr)
+    local price = scanState.mark.labeledPrice(text)
+    if not price and not priceStr:find('Владел',1,true) and not priceStr:find('Продавец',1,true)
+        and not priceStr:find('Пробег',1,true) and not priceStr:find('км',1,true) then
+        price=parsePlatePrice(priceStr)
+    end
     if not price or price <= 0 then return nil end
     return 'sale', model, price, scanState.mark.turboOf(text)
 end
@@ -2332,7 +2460,7 @@ local function notifyNewSale(kind, model, price, turbo)
             avg = avg,
             turbo = turbo,
             text = plain,
-            title = 'AutoABarz',
+            title = 'ABarz',
             icon_path = noticeLogo,
             icon_uv = {0.04, 0.11, 0.97, 0.75},
             theme = 'winter',
@@ -2467,7 +2595,7 @@ function scanState.mark.flushShort()
             scanState.mark.pendingShort[id] = nil
         elseif scanState.mark.isSign(id) then
             scanState.mark.pendingShort[id] = nil
-            pcall(onNewSalePlate, item.key, item.text, nil, item.x, item.y, item.z, id)
+            scanState.diag.call('marketplace','plate',onNewSalePlate, item.key, item.text, nil, item.x, item.y, item.z, id)
         end
     end
 end
@@ -2522,35 +2650,6 @@ local function rememberPlate(key, model, price, x, y, z, owner)
     if n > 250 and oldestKey then
         knownPlates[oldestKey] = nil
     end
-end
-
-local function nearestPlate(maxDist)
-    maxDist = maxDist or 22
-    local px, py, pz = playerPos()
-    if not px then return nil end
-    local best, bestD
-    local now = os.clock()
-    for _, p in pairs(knownPlates) do
-        if p.x and p.y and p.z and (now - p.t) < 180 then
-            local d = dist3(px, py, pz, p.x, p.y, p.z)
-            if d <= maxDist and (not bestD or d < bestD) then
-                best, bestD = p, d
-            end
-        end
-    end
-    return best, bestD
-end
-
-local function lastFreshPlate(maxAge)
-    maxAge = maxAge or 20
-    local now = os.clock()
-    local best
-    for _, p in pairs(knownPlates) do
-        if (now - p.t) <= maxAge then
-            if not best or p.t > best.t then best = p end
-        end
-    end
-    return best
 end
 
 -- Табличка ↔ ПТС: Mercedes/Mercedes-Benz ок; W140 ≠ W221; «просто ближайшая» — нет.
@@ -2615,14 +2714,26 @@ scanState.findLot = function(model, owner)
     local now = os.clock()
     local px, py, pz = playerPos()
     local maxDist = 12
+    local function nick(value)
+        if type(value)~='string' then return end
+        local name=normalizeName(value:gsub('^%[%d+%]%s*',''):gsub('%s*%[%d+%]%s*$','')):lower()
+        if name~='' then return name end
+    end
+    owner=nick(owner)
 
-    local best -- { price, score, dist, t, plateModel }
+    local best,ambiguous -- Never choose randomly between equal candidates.
     for _, row in pairs(knownPlates) do
         local p = tonumber(row.price) or 0
-        if p > 0 and (not owner or not row.owner or row.owner == owner)
+        local seller=nick(row.owner)
+        if p > 0 and (not owner or not seller or seller==owner)
             and ((row.objectId and scanState.mark.objects[row.objectId]) or (now - (row.t or 0)) < 90) then
             local ok, score = modelsMatchForLot(row.model, model)
             if ok then
+                if owner and seller==owner then score=score+20 end
+                if row.objectId then
+                    local x,y,z=tryObjectPos(row.objectId)
+                    if x and y and z then row.x,row.y,row.z=x,y,z end
+                end
                 local d = nil
                 if px and row.x and row.y and row.z then
                     d = dist3(px, py, pz, row.x, row.y, row.z)
@@ -2639,7 +2750,10 @@ scanState.findLot = function(model, owner)
                     elseif score == best.score and d == best.dist and row.t > best.t then
                         better = true
                     end
+                    local tied=best and score==best.score and math.abs(d-best.dist)<0.05
+                    if tied and best.price~=p then ambiguous=true end
                     if better then
+                        if not tied then ambiguous=false end
                         best = {
                             price = p,
                             score = score,
@@ -2652,7 +2766,7 @@ scanState.findLot = function(model, owner)
             end
         end
     end
-    if best then return best.price, best.plateModel end
+    if best and not ambiguous then return best.price, best.plateModel end
     return nil
 end
 
@@ -2722,6 +2836,7 @@ function pendingSell.findLot(model, price)
 end
 
 function pendingSell.addLot(model, price, source)
+    if not scanState.history.ready() then return false end
     price = cleanPriceNum(price)
     if not price then return false end
     model = normalizeName(model or pendingSell.draftModel or '')
@@ -2782,7 +2897,7 @@ function pendingSell.localNick()
     local ok,found,id=pcall(sampGetPlayerIdByCharHandle,PLAYER_PED)
     if ok and found then
         local good,nick=pcall(sampGetPlayerNickname,id)
-        if good then return ensure_utf8(tostring(nick)) end
+        if good and type(nick)=='string' and nick~='' then return ensure_utf8(nick) end
     end
 end
 
@@ -2802,6 +2917,7 @@ function pendingBuy.reset()
     pendingBuy.model,pendingBuy.price,pendingBuy.source='',0,''
     pendingBuy.basePrice,pendingBuy.fee,pendingBuy.token,pendingBuy.dialogId=nil,nil,nil,nil
     pendingBuy.t=0
+    pendingBuy.dialogText=nil
 end
 
 local function snapshotSellFromPlate()
@@ -2842,6 +2958,7 @@ local function snapshotSellFromPlate()
 end
 
 local function addDeal(action, model, price, source, transactionId)
+    if not scanState.history.ready() then return false end
     model = normalizeName(model or 'Транспорт')
     if model == '' then model = 'Транспорт' end
     price = tonumber(price) or 0
@@ -2856,7 +2973,7 @@ local function addDeal(action, model, price, source, transactionId)
         time = nowt,
         source = tostring(source or ''),
     }
-    while #dealLogs > 300 do table.remove(dealLogs, 1) end
+    scanState.history.totals,scanState.history.confirm=nil,nil
     saveDealLogs()
     if action == 'buy' then
         if price > 0 then
@@ -2878,11 +2995,11 @@ function pendingSell.commit(entry, model, price, source, lotId)
     if entry.state == 'recorded' then return false end
     model,price=normalizeName(model or ''),cleanPriceNum(price)
     if isGenericCarName(model) or not price then return false end
-    local index,lot
+    local index
     if entry.action == 'sell' then
         if lotId then
-            for i,value in ipairs(pendingSell.lots) do if value.id == lotId then index,lot=i,value; break end end
-        else index,lot=pendingSell.findLot(model,price) end
+            for i,value in ipairs(pendingSell.lots) do if value.id == lotId then index=i; break end end
+        else index=pendingSell.findLot(model,price) end
     end
     entry.state,entry.model,entry.price='recorded',model,price
     if scanState.manualConfirmation == entry.id then scanState.manualConfirmation=nil end
@@ -2891,8 +3008,9 @@ function pendingSell.commit(entry, model, price, source, lotId)
         local removed=table.remove(pendingSell.lots,index)
         if scanState.marketplace then scanState.marketplace.retire(removed) end
     end
-    addDeal(entry.action,model,price,source,entry.id)
-    saveDealLogs()
+    local quote=pendingSell.directQuote
+    if entry.action=='sell' and quote and pendingSell.sameModel(model,quote.model) and price==quote.price then pendingSell.directQuote=nil end
+    if not addDeal(entry.action,model,price,source,entry.id) then saveDealLogs() end
     return true
 end
 
@@ -2922,6 +3040,7 @@ function pendingSell.confirmGeneric(action)
             return
         end
     end
+    local direct=pendingSell.directQuote
     local entry={id=pendingSell.newId('tx'),action=action,state='waiting',at=os.time(),
         deadline=os.clock()+2.5,candidates={}}
     if action == 'buy' then
@@ -2929,6 +3048,13 @@ function pendingSell.confirmGeneric(action)
             entry.model,entry.price,entry.basePrice,entry.context = pendingBuy.model,pendingBuy.price,pendingBuy.basePrice,pendingBuy.token
         end
         pendingBuy.reset()
+    elseif direct and os.clock()-direct.at<90 and (direct.stage=='approved' or direct.stage=='offered') then
+        entry.model,entry.price,entry.direct=direct.model,direct.price,true
+        entry.lotId=''
+        for _,lot in ipairs(pendingSell.lots) do
+            if scanState.marketplace.vehicleIdentity(lot)==direct.vehicle then entry.lotId=lot.id;break end
+        end
+        pendingSell.directQuote=nil
     else
         snapshotSellFromPlate()
         local hasActive=false
@@ -2981,6 +3107,8 @@ function pendingSell.pumpConfirmations()
             local done=false
             if entry.action == 'buy' and entry.model and entry.price then
                 done=pendingSell.commit(entry,entry.model,entry.price,'dialog')
+            elseif entry.action=='sell' and entry.direct then
+                done=pendingSell.commit(entry,entry.model,entry.price,'sellcarto',entry.lotId)
             elseif entry.action == 'sell' and #entry.candidates==1 then
                 local candidate=entry.candidates[1]
                 for _,lot in ipairs(pendingSell.lots) do
@@ -3006,11 +3134,37 @@ function pendingSell.pumpConfirmations()
 end
 
 local function noteDealDialog(title, text, dialogId)
+    if not scanState.history.ready() then return false end
     title = repair_mojibake(stripColors(ensure_utf8(tostring(title or ''))))
     text = repair_mojibake(stripColors(ensure_utf8(tostring(text or ''))))
 
-    if title:find('Подтверждение покупки', 1, true) then
+    -- /sellcarto: an offer is context only; server success records the deal.
+    if tonumber(dialogId)==15085 and title=='Подтверждение продажи' then
+        local model,vehicle,amount=text:match('ваш автомобиль%s+(.-)%[carid:%s*(%d+)%]%s+за%s+:CASHV?:([%d%.,]+)')
+        local price=amount and parsePlatePrice(amount)
+        if model and price then
+            local previous=pendingSell.directQuote
+            if not previous or previous.model~=normalizeName(model) or previous.price~=price or previous.vehicle~=vehicle then
+                pendingSell.directQuote={model=normalizeName(model),vehicle=vehicle,price=price,at=os.clock(),stage='quoted',dialogId=dialogId}
+            end
+        end
+    end
+    local directBuyer=tonumber(dialogId)==1234 and title=='Продажа транспорта'
+        and not text:find('Вы предлагаете',1,true)
+        and (text:find('предлагает вам',1,true) or text:find('предлагает Вам',1,true))
+        and text:find('купить',1,true)
+    if tonumber(dialogId)==1234 and title=='Продажа транспорта' and text:find('Вы предлагаете',1,true) then
+        local model=text:match('Модель:%s*([^\r\n]+)')
+        local amount=text:match('Цена:%s*:CASHV?:([%d%.,]+)')
+        local quote=pendingSell.directQuote
+        if quote and model and normalizeName(model)==quote.model and parsePlatePrice(amount or '')==quote.price then
+            quote.stage='offered';quote.at=os.clock()
+        end
+    end
+    if title:find('Подтверждение покупки', 1, true) or directBuyer then
+        if pendingBuy.active and pendingBuy.dialogId==dialogId and pendingBuy.dialogText==text then return end
         pendingBuy.reset()
+        pendingBuy.dialogText=text
         pendingBuy.token = pendingSell.newId('quote')
         pendingBuy.dialogId = dialogId
         local model = text:match('Транспорт:%s*([^\r\n]+)') or text:match('Модель:%s*([^\r\n]+)')
@@ -3052,6 +3206,7 @@ local function noteDealDialog(title, text, dialogId)
 end
 
 local function processDealChat(raw)
+    if not scanState.history.ready() then return false end
     local clean = repair_mojibake(stripColors(ensure_utf8(tostring(raw or ''))))
     if clean == '' then return end
     if scanState.marketplace then
@@ -3151,22 +3306,26 @@ onNewSalePlate = function(key, text, minPrice, x, y, z, sampId)
     -- Text on arbitrary world objects is not an offer, even when it contains money.
     -- Wait for a confirmed sign if its create RPC has not arrived yet.
     if sampId and not fromSign then
-        if not scanState.mark.objects[sampId] and not scanState.mark.objectHandle(sampId)
-            and scanState.mark.looksLikePlate(text) then
+        if not scanState.mark.objects[sampId] and scanState.mark.looksLikePlate(text) then
             scanState.mark.holdShort(sampId,key,text,x,y,z)
         end
         return
     end
     local kind, model, price, turbo = parseSalePlate(text)
-    if not kind then
-        local tt = scanState.mark.turboOf(text) == 'Twin Turbo'
-        if fromSign then
-            kind, model, price, turbo = scanState.mark.parseShort(text)
-        elseif sampId and not scanState.mark.objectHandle(sampId) and scanState.mark.looksLikePlate(text) then
-            scanState.mark.holdShort(sampId, key, text, x, y, z)
+    if not kind and fromSign then
+        kind,model,price,turbo=scanState.mark.parseShort(text)
+    end
+    if not kind and fromSign and knownPlates[key] then
+        local previous=knownPlates[key]
+        local line=scanState.mark.clean(text):match('^%s*([^\n]+)%s*$')
+        local changed=line and scanState.mark.labeledPrice(line)
+        if changed and changed>0 then
+            previous.price,previous.t=changed,os.clock()
+            return
         end
     end
     if not kind then return end
+    if fromSign then scanState.mark.pendingShort[sampId]=nil end
     if kind == 'sale' and minPrice and price < minPrice then return end
 
     x, y, z = tonumber(x), tonumber(y), tonumber(z)
@@ -3174,6 +3333,10 @@ onNewSalePlate = function(key, text, minPrice, x, y, z, sampId)
         x, y, z = tryObjectPos(sampId)
     end
     local owner=scanState.mark.ownerOf(text)
+    local prior=knownPlates[key]
+    if prior and prior.model==model and prior.objectId==sampId and not (x and y and z) then
+        x,y,z=prior.x,prior.y,prior.z
+    end
     rememberPlate(key, model, price, x, y, z, owner)
     if knownPlates[key] then knownPlates[key].objectId=sampId end
     local _, _, _, _, vice = scanState.mark.parseVice(text)
@@ -3182,7 +3345,7 @@ onNewSalePlate = function(key, text, minPrice, x, y, z, sampId)
         scanState.marketplace.observeOwn(text,model,price,turbo,owner,sampId,x,y,z)
     end
 
-    local own, ownIdx, ownLot = pendingSell.isOwn(model, price, owner)
+    local own, _, ownLot = pendingSell.isOwn(model, price, owner)
     if own and ownLot and isGenericCarName(ownLot.model) then
         local dist
         if x and y and z then
@@ -3206,7 +3369,7 @@ onNewSalePlate = function(key, text, minPrice, x, y, z, sampId)
     if notifyNewSales[0] and not own then
         local okN, errN = pcall(notifyNewSale, kind, model, price, turbo)
         if not okN then
-            print('AutoABarz notify: ' .. tostring(errN))
+            print('ABarz notify: ' .. tostring(errN))
         end
         if scanState.mark.inAb() and (fromSign or turbo == 'Twin Turbo') then
             pcall(scanState.mark.play)
@@ -3235,7 +3398,7 @@ local function pollSale3dTexts()
     for id = 0, 2047 do
         local okd, defined = pcall(sampIs3dTextDefined, id)
         if okd and defined then
-            local ok, a, b, c, d, e, f, g, h, i7 = pcall(sampGet3dTextInfoById, id)
+            local ok, a, b, c, d, e, f = pcall(sampGet3dTextInfoById, id)
             if ok then
                 local text, x, y, z
                 if type(a) == 'string' then
@@ -3268,7 +3431,7 @@ local function pumpSales()
         local chats = incomingChat
         incomingChat = {}
         for i = 1, nc do
-            pcall(processDealChat, chats[i])
+            scanState.diag.call('deals','chat.parse',processDealChat, chats[i])
         end
     end
 
@@ -3282,7 +3445,7 @@ local function pumpSales()
             local it = batch[i]
             local object=it.sampId and scanState.mark.objects[it.sampId]
             if not it.generation or (object and object.generation == it.generation) then
-                pcall(onNewSalePlate, it.key, it.text, it.minPrice, it.x, it.y, it.z, it.sampId)
+                scanState.diag.call('marketplace','plate',onNewSalePlate, it.key, it.text, it.minPrice, it.x, it.y, it.z, it.sampId)
             end
         end
     end
@@ -3304,25 +3467,6 @@ local function pumpSales()
 end
 
 ---------------------------------------------------------------------------
--- Хуки
----------------------------------------------------------------------------
-local function chainArz(name, fn)
-    if not (ok_arz and arz) then return end
-    local prev = arz[name]
-    arz[name] = function(packet)
-        local r
-        pcall(function() r = fn(packet) end)
-        if prev then
-            local okp, pr = pcall(prev, packet)
-            if okp then
-                if pr == false then return false end
-                if type(pr) == 'table' then return pr end
-            end
-        end
-        return r
-    end
-end
-
 -- Средняя цена в техпаспорте. JS/диалог — из main, не из RPC.
 local passportJob = { at = 0, model = '', tries = 0, sid = 0 }
 
@@ -3441,30 +3585,6 @@ local function queuePassportDialogPatch(id, style, title, btn1, btn2, text)
     if utf:find('Средняя цена:', 1, true) or utf:find('Дешевле средней', 1, true) then return end
     local model = parsePassportModel(text)
     local owner = scanState.mark.ownerOf(utf)
-    local avg, avgName = nil, nil
-    if model then avg, avgName = resolveAvgForModel(model) end
-    -- приоритет: табличка рядом → текст ПТС (цена продажи)
-    local lot = model and select(1, scanState.findLot(model, owner)) or nil
-    if (not lot or lot <= 0) then
-        lot = passportLotFromText(utf)
-    end
-    local avgLabel = avg and fmtMoney(avg) or (scanState.isViceCity() and 'нет системных средних цен на Vice City' or 'нет в базе')
-    if avg and avgName and model and foldName(avgName) ~= foldName(model) then
-        avgLabel = ('%s (%s)'):format(avgLabel, avgName)
-    end
-    local parts = { ('Средняя цена: %s'):format(avgLabel) }
-    if lot and lot > 0 then
-        parts[#parts + 1] = ('Лот: %s'):format(fmtMoney(lot))
-        local vs = vsAvgInfo(lot, avg)
-        if vs.title == 'Дешевле средней' then
-            parts[#parts + 1] = ('{%s}%s %s'):format(vs.samp, vs.title, vs.detail)
-        elseif vs.title == 'Дороже средней' then
-            parts[#parts + 1] = ('{%s}%s %s'):format(vs.samp, vs.title, vs.detail)
-        elseif vs.title then parts[#parts+1] = vs.title end
-    else
-        parts[#parts+1] = 'Цена лота: не определена'
-    end
-    local line = d('\n\n' .. table.concat(parts, '\n'))
     passportJob.patch = {
         finger = scanState.currentDialog and scanState.currentDialog.finger,
         id = tonumber(id) or DIALOG_PASSPORT_ID,
@@ -3472,9 +3592,40 @@ local function queuePassportDialogPatch(id, style, title, btn1, btn2, text)
         title = title or '',
         btn1 = (btn1 and tostring(btn1) ~= '') and btn1 or 'Закрыть',
         btn2 = btn2 or '',
-        text = text .. line,
-        at = os.clock() + 0.03,
+        original=text, model=model, owner=owner, fallback=passportLotFromText(utf),
+        at=os.clock()+0.04, deadline=os.clock()+8,
     }
+end
+
+-- Both passport views use the same price and comparison; only the styling differs.
+function passportJob.label(model,lot,cef)
+    local avg,matched
+    if model then avg,matched=resolveAvgForModel(model) end
+    local label=avg and fmtMoney(avg) or 'нет в базе'
+    if avg and matched and foldName(matched)~=foldName(model) then
+        label=('%s (%s)'):format(label,matched)
+    end
+    local first=(cef and 'Средняя: ' or 'Средняя цена: ')..label
+    if scanState.isViceCity() then
+        first=cef and 'Vice City: системные средние цены отсутствуют' or 'Средняя цена: нет системных средних цен на Vice City'
+    end
+    local lines,color={first},'#d7ecff'
+    if lot and lot>0 then
+        lines[#lines+1]='Лот: '..fmtMoney(lot)
+        local vs=vsAvgInfo(lot,avg)
+        if vs.title then
+            local prefix=not cef and vs.detail~='' and ('{'..vs.samp..'}') or ''
+            lines[#lines+1]=prefix..vs.title..(vs.detail~='' and ' '..vs.detail or '')
+            color=vs.color
+        end
+    elseif not cef then
+        lines[#lines+1]='Цена лота: не определена'
+    end
+    return table.concat(lines,'\n'),color
+end
+
+function passportJob.render(patch,lot)
+    return patch.original..d('\n\n'..passportJob.label(patch.model,lot,false))
 end
 
 local function queuePassportOverlay(model, sid, lot, owner)
@@ -3483,48 +3634,20 @@ local function queuePassportOverlay(model, sid, lot, owner)
     passportJob.model = model
     passportJob.sid = tonumber(sid) or 0
     passportJob.lotOwner = owner
-    lot = tonumber(lot) or 0
-    if lot <= 0 then
-        lot = select(1, scanState.findLot(model, owner)) or 0
-    end
-    passportJob.lotPrice = (lot > 0) and lot or 0
-    passportJob.lotModel = model
+    passportJob.lotPrice = tonumber(lot) or 0
     passportJob.at = os.clock() + 0.28
     passportJob.tries = 0
 end
 
 local function injectPassportPrice(model)
     if not (ok_arz and arz and arz.eval) then return end
-    local avg, avgName = resolveAvgForModel(model)
-    -- только табличка этой модели рядом; stale lotPrice — лишь если модель та же
-    local lot = select(1, scanState.findLot(model, passportJob.lotOwner)) or 0
-    if lot <= 0
-        and passportJob.lotModel
-        and foldName(passportJob.lotModel) == foldName(model)
-    then
-        lot = tonumber(passportJob.lotPrice) or 0
-    end
-    if lot <= 0 then lot = 0 end
-    local avgLine = avg and ('Средняя: %s'):format(fmtMoney(avg)) or 'Средняя: нет в базе'
-    if scanState.isViceCity() then avgLine = 'Vice City: системные средние цены отсутствуют' end
-    if avg and avgName and model and foldName(avgName) ~= foldName(model) then
-        avgLine = ('Средняя: %s (%s)'):format(fmtMoney(avg), avgName)
-    end
-    local lines = { avgLine }
-    local color = '#d7ecff'
-    if lot > 0 then
-        lines[#lines + 1] = ('Лот: %s'):format(fmtMoney(lot))
-        local vs = vsAvgInfo(lot, avg)
-        if vs.title then
-            color = vs.color
-            lines[#lines + 1] = (vs.title .. ' ' .. vs.detail):gsub('%s+$', '')
-        end
-    end
-    local label = table.concat(lines, '\n')
+    local lot=scanState.findLot(model,passportJob.lotOwner) or passportJob.lotPrice
+    local label,color=passportJob.label(model,lot,true)
     local q = '"' .. tostring(label):gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\r', ''):gsub('\n', '\\n') .. '"'
     local js = [[
 var id='abarz-avg-price';
 var old=document.getElementById(id);
+if(old && old.textContent===]] .. q .. [[ && old.getClientRects().length) return;
 if(old) old.remove();
 var el=document.createElement('div');
 el.id=id;
@@ -3548,25 +3671,33 @@ box.appendChild(el);
 end
 
 local function pumpPassportOverlay()
-    local patch = passportJob.patch
-    if patch and os.clock() >= (patch.at or 0) then
-        passportJob.patch = nil
-        if patch.finger and (not scanState.currentDialog or scanState.currentDialog.finger ~= patch.finger) then return end
-        if type(sampIsDialogActive) == 'function' and not sampIsDialogActive() then return end
-        pcall(function()
-            if ok_cef and cefDlg and cefDlg.Show then
-                cefDlg.Show(patch.id, patch.title, patch.text, patch.btn1, patch.btn2, patch.style)
-            elseif sampShowDialog then
-                sampShowDialog(patch.id, patch.title, patch.text, patch.btn1, patch.btn2, patch.style)
+    local patch=passportJob.patch
+    local now=os.clock()
+    if not showPassportAvg[0] then passportJob.patch=nil;passportJob.at=0;return end
+    if patch and now>=patch.at then
+        if now>patch.deadline or (patch.finger and (not scanState.currentDialog or scanState.currentDialog.finger~=patch.finger))
+            or (type(sampIsDialogActive)=='function' and not sampIsDialogActive())
+            or (type(sampGetCurrentDialogId)=='function' and tonumber(sampGetCurrentDialogId())~=patch.id) then
+            passportJob.patch=nil
+        else
+            patch.at=now+0.25
+            local lot=(patch.model and scanState.findLot(patch.model,patch.owner)) or patch.fallback or 0
+            if patch.shown~=lot then
+                local text=passportJob.render(patch,lot)
+                local show=ok_cef and cefDlg and cefDlg.Show or sampShowDialog
+                if show then
+                    patch.rendered=text;passportJob.rendered=text;passportJob.dialogId=patch.id
+                    local ok,result=scanState.diag.call('marketplace','passport.show',show,patch.id,patch.title,text,patch.btn1,patch.btn2,patch.style)
+                    if ok and result~=false then patch.shown=lot end
+                end
             end
-        end)
-        return
+        end
     end
     if passportJob.at <= 0 then return end
     if os.clock() < passportJob.at then return end
     local model = passportJob.model
     passportJob.tries = (passportJob.tries or 0) + 1
-    if passportJob.tries < 4 then
+    if passportJob.tries < 22 then
         passportJob.at = os.clock() + 0.35
     else
         passportJob.at = 0
@@ -3592,11 +3723,10 @@ local function noteVehiclePassport(packet)
     if not model then
         model = parsePassportModel(text)
     end
-    -- 1) табличка рядом  2) CEF sellPrice  3) текст
-    local lot = model and select(1, scanState.findLot(model, owner)) or nil
-    if (not lot or lot <= 0) and type(doc) == 'table' then
+    -- Store only an explicit document price as fallback, never a cached sign.
+    local lot
+    if type(doc)=='table' then
         local raw = doc.sellPrice or doc.sell_price or doc.listingPrice or doc.lotPrice
-            or doc.price or doc.cost
         if type(raw) == 'table' then raw = raw.value or raw.price or raw[1] end
         local p
         if type(raw) == 'string' then p = parsePlatePrice(raw)
@@ -3613,7 +3743,11 @@ end
 
 local function ingestAbCefPacket(packet)
     if not packet then return end
-    scanState.marketplace.tuning.cef(packet)
+    local t=scanState.marketplace.tuning
+    if not scanState.diag.call('marketplace','tuning.cef',t.cef,packet) and t.sale
+        and tostring(packet.event):find('event.inventory.',1,true)==1 then
+        t.sale.failed=true
+    end
     scanState.marketplace.quality.cef(packet)
     local jsonText0 = tostring(packet.jsonText or '')
     local evName = tostring(packet.event or '')
@@ -3625,7 +3759,7 @@ local function ingestAbCefPacket(packet)
         local ok, copy = safeDecodeJson(jsonText0)
         if ok then packet.json = copy end
     end
-    pcall(noteVehiclePassport, packet)
+    scanState.diag.call('marketplace','passport.cef',noteVehiclePassport,packet)
     if not scanState.active then return end
     local jsonText = jsonText0
     if jsonText == '' and type(packet.json) == 'string' then
@@ -3651,6 +3785,10 @@ local function queueCefSnap(packet)
         snap.jsonText = packet.json
     elseif type(packet.json) == 'table' then
         snap.json = packet.json
+    end
+    if snap.event=='event.api.setToken' then
+        if scanState.noteChatIdentity then scanState.noteChatIdentity(snap) end
+        return
     end
     local utf = ensure_utf8(text)
     if snap.event=='event.inventory.playerInventory' or snap.event=='event.inventory.updateCharacterTab'
@@ -3697,12 +3835,12 @@ end)
 -- Только окна АБ. Угон и похожие списки dlg не перезаписывают.
 local lastDlgFinger = ''
 local function onAnyDialog(id, style, title, btn1, btn2, text)
-    if scanState.marketplace.tuning.internalDialog(id,title,text,style) then return end
-    local kind = classifyDialog(id, title, text)
-    if kind == 'list' then
-        scanState.listUntil = os.clock() + 4
-    end
+    if scanState.marketplace.tuning.internalDialog(id,text) then return end
+    local kind = classifyDialog(title, text)
     local finger = table.concat({tostring(id),tostring(style),tostring(title),tostring(text)}, '\1')
+    local patch=passportJob.patch
+    if patch and patch.id==tonumber(id) and patch.rendered==text then return end
+    if not isPassportDialog(id,title) then passportJob.patch=nil end
     if finger == lastDlgFinger then return end
     lastDlgFinger = finger
     scanState.marketplace.tuning.saleDialog(id,text or '',finger)
@@ -3711,7 +3849,7 @@ local function onAnyDialog(id, style, title, btn1, btn2, text)
     if kind == 'other' then
         scanState.dlg = nil
         if scanState.active then
-            scanState.active, scanState.stopped = false, true
+            scanState.active = false
         end
     end
     local titleU = stripColors(ensure_utf8(tostring(title or '')))
@@ -3719,7 +3857,7 @@ local function onAnyDialog(id, style, title, btn1, btn2, text)
         queuePassportDialogPatch(id, style, title, btn1, btn2, text)
     end
     if title or text then
-        pcall(noteDealDialog, title, text, id)
+        scanState.diag.call('deals','dialog',noteDealDialog, title, text, id)
     end
     if not text then return end
     if kind ~= 'list' and kind ~= 'days' then return end
@@ -3732,7 +3870,7 @@ local function pumpCefDialog()
         local batch = incomingCef
         incomingCef = {}
         for i = 1, #batch do
-            pcall(ingestAbCefPacket, batch[i])
+            scanState.diag.call('scanner','cef.packet',ingestAbCefPacket, batch[i])
         end
     end
     if #incomingDlg > 0 then
@@ -3740,7 +3878,7 @@ local function pumpCefDialog()
         incomingDlg = {}
         for i = 1, #batch do
             local d = batch[i]
-            pcall(onAnyDialog, d.id, d.style, d.title, d.btn1, d.btn2, d.text)
+            scanState.diag.call('scanner','dialog',onAnyDialog, d.id, d.style, d.title, d.btn1, d.btn2, d.text)
         end
     end
     if not (ok_cef and cefDlg) then return end
@@ -3749,25 +3887,46 @@ local function pumpCefDialog()
     local title = cefDlg.GetTitle() or ''
     local text = cefDlg.GetDialogText() or ''
     if title == '' and text == '' then return end
+    if passportJob.rendered==text and passportJob.dialogId==id then return end
     onAnyDialog(id, cefDlg.GetStyle(), title, cefDlg.GetButton1(), cefDlg.GetButton2(), text)
 end
 
 if ok_ev and ev then
     local prevResponse = ev.onSendDialogResponse
     function ev.onSendDialogResponse(id, button, listitem, input)
+        if passportJob.patch and passportJob.patch.id==tonumber(id) then passportJob.patch=nil end
+        local quote=pendingSell.directQuote
+        if quote and quote.dialogId==id then
+            if tonumber(button)==1 then quote.stage='approved';quote.at=os.clock()
+            else pendingSell.directQuote=nil end
+        end
         if tonumber(button) == 0 then
             if pendingBuy.dialogId == id then pendingBuy.reset() end
             if pendingSell.draftDialogId == id then pendingSell.draftModel=''; pendingSell.draftAt=nil end
         end
-        if prevResponse then
-            local result=prevResponse(id,button,listitem,input)
-            if result~=nil then return result end
+        local result
+        if prevResponse then result=prevResponse(id,button,listitem,input) end
+        if result==nil then
+            local t=scanState.marketplace.tuning
+            local ok,response=scanState.diag.call('marketplace','tuning.confirm',t.saleResponse,id,button,listitem,input)
+            if ok then result=response end
         end
-        return scanState.marketplace.tuning.saleResponse(id,button,listitem,input)
+        -- Отложенный ответ сохраняет окно до завершения чтения тюнинга.
+        if result==false then return false end
+        if scanState.currentDialog and scanState.currentDialog.id==tonumber(id) then
+            scanState.currentDialog=nil
+            passportJob.at=0
+        end
+        return result
     end
     local prevDlg = ev.onShowDialog
     function ev.onShowDialog(id, style, title, btn1, btn2, text)
-        local handled,hide=pcall(scanState.marketplace.tuning.internalDialog,id,title,text,style)
+        if tonumber(id)==8905 then lastDlgFinger='' end
+        if isPassportDialog(id,title) and not (passportJob.patch and passportJob.patch.rendered==text) then
+            lastDlgFinger=''
+            passportJob.patch=nil
+        end
+        local handled,hide=scanState.diag.call('marketplace','tuning.dialog',scanState.marketplace.tuning.internalDialog,id,text)
         if handled and hide then return false end
         pcall(function()
             incomingDlg[#incomingDlg + 1] = {
@@ -3794,6 +3953,13 @@ if ok_ev and ev then
         return previousResult
     end
 
+    local prevRemoveLabel=ev.onRemove3DTextLabel
+    function ev.onRemove3DTextLabel(id)
+        local key='3d_'..tostring(id)
+        knownPlates[key],PLATES[key]=nil,nil
+        if prevRemoveLabel then return prevRemoveLabel(id) end
+    end
+
     local prevCreate = ev.onCreateObject
     function ev.onCreateObject(id, data)
         if type(data)=='table' then
@@ -3813,7 +3979,7 @@ if ok_ev and ev then
     end
     local prevDestroy = ev.onDestroyObject
     function ev.onDestroyObject(id)
-        if scanState.marketplace then pcall(scanState.marketplace.noteSignGone,id) end
+        if scanState.marketplace then scanState.diag.call('marketplace','sign.remove',scanState.marketplace.noteSignGone,id) end
         scanState.mark.objects[id]=nil
         scanState.mark.pendingShort[id]=nil
         PLATES['obj_'..tostring(id)]=nil
@@ -3845,7 +4011,13 @@ if ok_ev and ev then
                 scanState.marketplace.pendingClears[id]=v:match('^%s*$') and object and {generation=object.generation} or nil
                 if not v:match('^%s*$') then scanState.marketplace.retired[id]=nil end
             end
-            if type(v) == 'string' and v ~= '' then
+            if type(v)=='string' and v:match('^%s*$') and type(data)=='table' and data.materialId==1 then
+                local key='obj_'..tostring(id)
+                PLATES[key],knownPlates[key],scanState.mark.pendingShort[id]=nil,nil,nil
+                for i=#incomingPlates,1,-1 do
+                    if incomingPlates[i].sampId==id then table.remove(incomingPlates,i) end
+                end
+            elseif type(v) == 'string' and v ~= '' then
                 queuePlate({
                     key = 'obj_' .. tostring(tonumber(id) or 0),
                     text = v .. '',
@@ -3862,7 +4034,7 @@ if ok_ev and ev then
     local prevMsg = ev.onServerMessage
     function ev.onServerMessage(color, text)
         pcall(function()
-            if type(text) == 'string' and text ~= '' then
+            if type(text) == 'string' and text ~= '' and scanState.history.ready() then
                 incomingChat[#incomingChat + 1] = text .. ''
                 if #incomingChat > 40 then table.remove(incomingChat, 1) end
             end
@@ -3875,21 +4047,21 @@ if ok_ev and ev then
 
     local prevLost = ev.onConnectionLost
     function ev.onConnectionLost()
-        if scanState.marketplace then pcall(scanState.marketplace.close) end
+        if scanState.marketplace then scanState.diag.call('marketplace','close',scanState.marketplace.close) end
         pendingBuy.reset()
         scanState.mark.objects = {}
         knownPlates, PLATES, incomingPlates = {}, {}, {}
-        -- сразу в deals.json, до возможной выгрузки скрипта при реконнекте
-        pcall(forgetListed)
+        -- Сбросить лоты в журнале текущего персонажа до переподключения.
+        scanState.diag.call('deals','disconnect',forgetListed)
         if prevLost then pcall(prevLost) end
     end
     local prevClosed = ev.onConnectionClosed
     function ev.onConnectionClosed()
-        if scanState.marketplace then pcall(scanState.marketplace.close) end
+        if scanState.marketplace then scanState.diag.call('marketplace','close',scanState.marketplace.close) end
         pendingBuy.reset()
         scanState.mark.objects = {}
         knownPlates, PLATES, incomingPlates = {}, {}, {}
-        pcall(forgetListed)
+        scanState.diag.call('deals','disconnect',forgetListed)
         if prevClosed then pcall(prevClosed) end
     end
 else
@@ -3927,9 +4099,9 @@ local ok_effil, effil = pcall(require, 'effil')
 
 -- Очередь callback HTTP: не трогаем Lua/ImGui
 local httpCbQueue = {}
-local function queueHttpCb(cb, body, err, code)
+local function queueHttpCb(cb, body, err, code,marketNext)
     if type(cb) ~= 'function' then return end
-    httpCbQueue[#httpCbQueue + 1] = { cb, body, err, code }
+    httpCbQueue[#httpCbQueue + 1] = { cb, body, err, code,marketNext }
 end
 local function drainHttpCbQueue()
     if scanState.httpDraining then return end
@@ -3940,7 +4112,7 @@ local function drainHttpCbQueue()
     httpCbQueue = {}
     for i = 1, n do
         local item = batch[i]
-        pcall(item[1], item[2], item[3], item[4])
+        scanState.diag.call('errors','http.callback',item[1], item[2], item[3], item[4], item[5])
     end
     scanState.httpDraining = false
 end
@@ -3974,7 +4146,60 @@ function chatState.truncate(text, limit)
     return text
 end
 
-local function pushScriptChat(nick, text, isSelf, shareUrl)
+function chatState.setMessageTime(row, timestamp)
+    local value=tonumber(timestamp)
+    row.timestamp=nil
+    row.time='--:--:--'
+    if not value or value~=value or value<1 or value>4102444800 then return end
+    value=math.floor(value)
+    local ok,formatted=pcall(os.date,'%H:%M:%S',value)
+    if ok then row.timestamp=value;row.time=formatted end
+end
+
+function chatState.identityKey()
+    local ok,host,port=pcall(sampGetCurrentServerAddress)
+    if not ok or not host or host=='' or host=='0.0.0.0' then return end
+    local gotNick,nick=pcall(myNickname)
+    if not gotNick or nick=='Я' then return end
+    return scanState.canonicalServerHost(host)..':'..tostring(tonumber(port) or 7777)..'/'..nick
+end
+
+function chatState.validUid(value)
+    value=tonumber(value)
+    if value and value==math.floor(value) and value>0 and value<1000000000 then return value end
+end
+
+function chatState.localUid()
+    local key=chatState.identityKey()
+    if not key then return end
+    if chatState.identityLoaded~=key then
+        chatState.identityLoaded=key
+        chatState.identity=nil
+        local file=io.open(DATA_DIR..'\\chat-identity.json','rb')
+        if file then
+            local raw=file:read(4096);file:close()
+            local ok,data=safeDecodeJson(raw or '')
+            if ok and data.key==key then chatState.identity=chatState.validUid(data.uid) end
+        end
+    end
+    return chatState.identity
+end
+
+function scanState.noteChatIdentity(packet)
+    local data=packet.json
+    if type(data)~='table' then
+        local ok,parsed=safeDecodeJson(packet.jsonText or '')
+        if ok then data=parsed end
+    end
+    if type(data)=='table' and type(data[1])=='table' then data=data[1] end
+    local uid=type(data)=='table' and chatState.validUid(data.accountid)
+    local key=chatState.identityKey()
+    if not uid or not key then return end
+    chatState.identityLoaded,chatState.identity=key,uid
+    scanState.writeJsonFile(DATA_DIR..'\\chat-identity.json',{key=key,uid=uid})
+end
+
+local function pushScriptChat(nick, text, isSelf, shareUrl, timestamp, uid, authorBadge)
     nick = tostring(nick or '?')
     text = tostring(text or '')
     if text == '' then return end
@@ -3982,7 +4207,8 @@ local function pushScriptChat(nick, text, isSelf, shareUrl)
         shareUrl = scanState.cloud.shareUrl(text)
     end
     chatLines[#chatLines + 1] = {
-        time = os.date('%H:%M:%S'),
+        uid = chatState.validUid(uid),
+        authorBadge = authorBadge == 'wrench' and 'wrench' or nil,
         nick = nick,
         text = text,
         self = isSelf and true or false,
@@ -3992,6 +4218,7 @@ local function pushScriptChat(nick, text, isSelf, shareUrl)
         local old = table.remove(chatLines, 1)
         if old.messageId then chatState.outgoing[old.messageId]=nil end
     end
+    chatState.setMessageTime(chatLines[#chatLines],timestamp or (isSelf and os.time()))
     chatScrollDown = true
     return chatLines[#chatLines]
 end
@@ -4163,9 +4390,6 @@ scanState.pumpHttpJobs = function()
         end
         if done then
             code = tonumber(code) or 0
-            if not (okFlag==true or okFlag==1) then
-                scanState.lastHttpError=tostring(payload or 'error'):sub(1,160)..' ['..tostring(code)..']'
-            end
             if okFlag == true or okFlag == 1 then
                 queueHttpCb(job.cb, tostring(payload or ''), nil, code > 0 and code or 200)
             else
@@ -4213,11 +4437,14 @@ function scanState.cloud.checkConnection()
         c.checking=false
         local ok,data=safeDecodeJson(body or '')
         if not err and tonumber(code)==200 and ok and type(data)=='table' and data.ok==true and data.service=='abarz' then
+            scanState.diag.health='доступен · '..os.date('%H:%M:%S')
             chat('ABarz API доступен. Соединение работает.','success')
         else
+            scanState.diag.health='ошибка · '..os.date('%H:%M:%S')
+            scanState.diag.note('errors','api.health',tonumber(code) and tonumber(code)>=300 and ('HTTP '..tonumber(code)) or 'network or invalid reply')
             local detail=c.error(err or (not ok and 'некорректный ответ API') or body,code)
             chat(detail,'error')
-            print('ABarz connection check: '..detail)
+            print('ABarz connection check failed')
         end
     end,12)
 end
@@ -4257,6 +4484,7 @@ function scanState.cloud.request(method,topic,suffix,body,callback,timeout)
     if urgent then m.pollUrgent=false end
     c.queue[#c.queue+1]={method=method,topic=topic,body=body or '',callback=callback,
         marketGeneration=market and m.viewGeneration or nil,urgent=urgent,
+        marketAfter=market and (tostring(suffix):match('[?&]after=([a-f0-9%-]+)') or '') or nil,
         since=tostring(suffix):match('[?&]since=([%w_%-]+)'),untilAt=os.clock()+(tonumber(timeout) or 12)+20}
     c.pollReadyAt=c.pollReadyAt or (os.clock()+0.1)
 end
@@ -4265,7 +4493,7 @@ function scanState.cloud.uploadPrices(topic,payload,nick,callback)
     local c=scanState.cloud
     if not c.url then queueHttpCb(callback,nil,'ABarz API не настроен',0); return end
     if #c.queue>=128 then queueHttpCb(callback,nil,'ABarz API: очередь переполнена',0); return end
-    c.queue[#c.queue+1]={method='SHARE',topic=topic,body=payload,nick=nick,callback=callback,untilAt=os.clock()+80}
+    c.queue[#c.queue+1]={method='SHARE',topic=topic,body=payload,nick=nick,uid=chatState.localUid(),callback=callback,untilAt=os.clock()+80}
 end
 
 function scanState.cloud.register()
@@ -4329,7 +4557,7 @@ function scanState.cloud.pump()
         if not index then break end
         local job=table.remove(c.queue,index)
         local share=job.method=='SHARE'
-        c.send(share and '/v1/prices' or '/v1/publish',share and {topic=job.topic,payload=job.body,nick=job.nick} or {topic=job.topic,message=job.body},function(body,err,code)
+        c.send(share and '/v1/prices' or '/v1/publish',share and {topic=job.topic,payload=job.body,nick=job.nick,uid=job.uid} or {topic=job.topic,message=job.body},function(body,err,code)
             queueHttpCb(job.callback,body,err,code)
         end)
     end
@@ -4340,7 +4568,7 @@ function scanState.cloud.pump()
     local topics,jobs,remaining={},{},{}
     for _,job in ipairs(c.queue) do
         if job.method=='GET' and #topics<2 then
-            topics[#topics+1]={topic=job.topic,since=job.since or '1h'}; jobs[#jobs+1]=job
+            topics[#topics+1]={topic=job.topic,since=job.since or '1h',marketAfter=job.marketAfter}; jobs[#jobs+1]=job
         else remaining[#remaining+1]=job end
     end
     c.queue=remaining
@@ -4352,337 +4580,313 @@ function scanState.cloud.pump()
         local ok,data=safeDecodeJson(body or '')
         for index,job in ipairs(jobs) do
             local stream=ok and type(data.streams)=='table' and data.streams[index]
-            if err or not stream or stream.topic~=job.topic or type(stream.body)~='string' then
+            if err or type(stream)~='table' or stream.topic~=job.topic or type(stream.body)~='string' then
                 queueHttpCb(job.callback,nil,err or 'ABarz API: некорректный ответ каталога',code)
-            else queueHttpCb(job.callback,stream.body,nil,200) end
+            else queueHttpCb(job.callback,stream.body,nil,code or 200,stream.marketNext) end
         end
     end)
 end
 
+-- Vehicle photos use the installed inventory archive. No HTTP or disk image cache.
 function carImg.safeKey(name)
-    name = normalizeName(name):lower()
-    name = name:gsub('[^%w%+%-%._]+', '_')
-    name = name:gsub('_+', '_'):gsub('^_', ''):gsub('_$', '')
-    if name == '' then name = 'car' end
-    if #name > 80 then name = name:sub(1, 80) end
-    return name
+    name=normalizeName(name):lower():gsub('[^%w%+%-%._]+','_')
+    name=name:gsub('_+','_'):gsub('^_',''):gsub('_$','')
+    return name~='' and name:sub(1,80) or 'car'
 end
-
-function carImg.releaseSlot(slot)
-    if type(slot) == 'table' then slot.tex = nil end
+function carImg.normKey(name)
+    return normalizeName(name):lower():gsub('mercedes%-benz','mercedes'):gsub('mercedes benz','mercedes')
+        :gsub('%s+',' '):gsub('^%s+',''):gsub('%s+$','')
 end
-
 function carImg.ensureSlot(name)
-    name = normalizeName(name)
-    local slot = carImg.slots[name]
+    name=normalizeName(name)
+    local slot=carImg.slots[name]
     if not slot then
-        slot = { status = 'idle', path = '', tex = nil, msg = '', model_id = nil }
-        carImg.slots[name] = slot
+        slot={status='idle',msg='',attempts=0}
+        carImg.slots[name]=slot
     end
+    carImg.tick=carImg.tick+1;slot.used=carImg.tick
     return slot
 end
-
-function carImg.normKey(s)
-    s = normalizeName(s):lower()
-    s = s:gsub('mercedes%-benz', 'mercedes'):gsub('mercedes benz', 'mercedes')
-    s = s:gsub('lamborghini%s+', ''):gsub('porsche%s+', 'porche ')
-    s = s:gsub('%s+', ' '):gsub('^%s+', ''):gsub('%s+$', '')
-    return s
-end
-
-function carImg.ingestVehiclesJson(raw)
-    local ok,rows=safeDecodeJson(raw)
-    if not ok or type(rows)~='table' then return 0 end
-    local mapped,n={},0
-    for _,source in ipairs(rows) do
-        if type(source)=='table' then
-            local name=normalizeName(source.name or '')
-            local sid,mid=tonumber(source.server_id),tonumber(source.model_id)
-            if name~='' and sid and sid>0 and sid==math.floor(sid) then
-                local key=name:lower()
-                local previous=mapped[key]
-                mapped[key]={name=name,model_id=mid,server_id=sid,img_id=sid,key=carImg.normKey(name),
-                    ambiguous=previous and (previous.ambiguous or previous.server_id~=sid) or false}
-                n=n+1
-            end
-        end
+carImg.nameAliases={
+    ["Shelby GT500"]="Ford Mustang Shelby GT500",
+    ["Mazda RX7"]="Mazda RX7 Veilside FD",
+    ["Mercedes S500"]="Mercedes-Benz S500 4Matic",
+    ["Mercedes X"]="Mercedes-Benz X Class",
+    ["Haval H6"]="Haval H6 2.0 GDIT",
+    ["Toyota LC VXR"]="Toyota Land Cruiser VXR V8 4",
+    ["G63 6x6"]="Mercedes-AMG G63 6x6",
+    ["Mercedes E53"]="Mercedes e53 AMG 2025",
+    ["Maserati MC-20"]="Maseratti MC-20",
+    ["Gran Turismo"]="Maseratti Gran Turismo НГ",
+    ["Maserati Mansory"]="Maserati MC 20 Mansory",
+    ["Bentley GT3"]="Bentley Continental GT3",
+    ["Lexus LC"]="Lexus LC 500 Convertible",
+    ["Firebird"]="Pontiac Firebird Trans-AM",
+    ["Ural with Donut"]="Урал с Пончиком",
+    ["Mclaren 570s"]="Mclaren 570s Carbon",
+    ["Fiat 501"]="Fiat 501(Шелби)",
+    ["LP картинг"]="LP детский",
+    ["LP Urus картинг"]="LP Urus детский",
+    ["LP G-Wagen"]="LP G-Wagen детский",
+    ["Inter Bus"]="Los-Santos Inter Bus C.",
+    ["Pereniel"]="Perennial",
+    ["Mountain"]="Mountain Bike",
+    ["Cement"]="Cement Truck",
+    ["Mercedes GT63"]="Mercedes GT63s AMG",
+    ["Mercedes E55"]="Mercedes-Benz E 55 AMG",
+    ["McQueen"]="Lightning McQueen",
+    ["Aston Martin One"]="Aston Martin One-77",
+    ["Mercedes CLA 45"]="Mercedes CLA 45 AMG",
+    ["Mercedes CLS 63"]="Mercedes CLS 63 AMG",
+    ["Toyota LC Prado"]="Toyota Land Cruiser Prado",
+    ["Monster Grave"]="Monster Grave Digger",
+    ["Project One"]="Mercedes-AMG Project One R50",
+    ["Ferrari SP2"]="Ferrari Monza SP2",
+    ["Stumpjumper"]="Specialized Stumpjumper",
+    ["Tallboy"]="Santa Cruz Tallboy",
+    ["Holding Bus"]="Holding Bus Company",
+    ["VC - Police Car"]="VC - Police",
+    ["Injection"]="BF Injection",
+    ["Tesla S"]="Tesla Model S",
+    ["Tesla X"]="Tesla Model X",
+    ["Mercedes EQC"]="Mercedes-Benz EQC 400",
+    ["BMW M5 F10"]="BMW F10",
+    ["Corvette ZO6"]="Chevrolet Corvette Z06",
+    ["Pegassi [V]"]="Infernus Pegassi [V]",
+    ["Mercedes SL65"]="Mercedes-Benz SL 65 AMG",
+    ["Velociraptor 6x6"]="Hennessey Velociraptor 6x6",
+    ["Ford Bonco"]="Ford Bronco",
+    ["AMG-GT Black"]="Mercedes-AMG GT Black",
+    ["Volvo Diamond"]="Volvo 460 'Diamond'",
+    ["Optimus Prime"]="Optimus Prime Track",
+    ["RR Boat"]="Rolls Royce Boat Tail",
+    ["Apollo Intensa"]="Apollo Intensa Emozione",
+    ["Mini Countryman"]="Mini Cooper Countryman",
+    ["VW Amarok"]="Volkswagen Amarok v6",
+    ["Cayenne Turbo GT"]="Porsche Cayenne Turbo GT 2022",
+    ["Naran Hyper"]="Naran Hyper Coupe",
+    ["Whiplash"]="Whiplash Fortnite",
+    ["Batlle Bus"]="Batlle Bus Fortnite",
+    ["911 GT3RS"]="Porsche 911 GT3RS 2024",
+    ["Rezvani"]="Rezvani Vengeance",
+    ["Huracan Off-Road"]="Lamborghini Huracan Sterrato Off-Road",
+    ["Escalade Larte"]="Cadillac Escalade Larte Design",
+    ["Impala Autogun"]="1967 Chevrolet Impala Autogun",
+    ["LC 200 FBI"]="Toyota Land Cruiser 200 FBI",
+    ["BMW M3 Touring"]="BMW М3 Touring",
+    ["MB Wendsday"]="Mercedes-Benz Wendsdey",
+    ["Q8 Mansory"]="Audi RS Q8 Mansory",
+    ["Spectre Mansory"]="Rolls Royse Spectre Mansory",
+    ["AMG-GT63 Coupe"]="Mercedes Benz AMG-GT63 Coupe 2024",
+    ["Bell FCX 001"]="BELL 001",
+    ["Panther 6x6"]="Rosenbauer Panther 6x6",
+    ["ROCKET GTS"]="BRABUS ROCKET GTS",
+    ["Lancia Delta"]="Lancia Delta Evo-e",
+    ["Lucid Air"]="Lucid Air Sapphire",
+    ["Toyota Corolla"]="Toyota GR Corolla",
+    ["Chery Tiggo"]="Chery Tiggo 7 Pro Max",
+    ["Mustang RTR"]="FBI Mustang RTR",
+    ["Nissan 180SX"]="Nissan 180SX Itasha",
+    ["Lambo Huracan"]="Lambo Huracan Pirate Edition",
+    ["Challanger Pirate"]="Dodge Challanger Pirate Edition",
+    ["Evo Time Attack"]="Mitsubishi Lancer Evo Time Attack",
+    ["Гена 003"]="Крокодил Гена 003",
+    ["Buick Regal"]="Buick Regal Grand NGNX",
+    ["School Bus"]="Pirate School Bus",
+    ["Skyline Vision"]="Nissan Skyline Vision GTR",
+    ["Pagani Zonda"]="Pagani Zonda Cinque",
+    ["Jeep Wrangler"]="Jeep Wrangler 24",
+    ["Аэродинамичность"]="Аэродинамичный автомобиль",
+    ["Felreaver"]="Felreaver Motorcycle",
+    ["Fantasy"]="Fantasy Chopper",
+    ["Warlords"]="Warlords Deathwheel",
+    ["Gigahorse"]="Gigahorse Mad Max",
+    ["Такси Франка"]="Такси Франкенштейна",
+    ["BMW Волшебник"]="BMW волшебника 2026",
+    ["Зверь Tier 1"]="Фура Зверя Tier 1",
+    ["Зверь Tier 2"]="Фура Зверя Tier 2",
+    ["Зверь Tier 3"]="Фура Зверя Tier 3",
+    ["Магнат Tier 1"]="Дирижабль Магната Tier 1",
+    ["Магнат Tier 2"]="Дирижабль Магната Tier 2",
+    ["Жемчужина Tier 3"]="Черная жемчужина Tier 3",
+    ["C35 Power Slide"]="С35 Power Slide",
+}
+carImg.brands={"mercedes-benz","mercedes benz","aston martin","rolls-royce","rolls royce","lamborghini","range rover","volkswagen","land rover","mitsubishi","alfa romeo","chevrolet","mercedes","cadillac","chrysler","maserati","infiniti","porsche","bentley","ferrari","bugatti","peugeot","renault","mclaren","hyundai","porche","toyota","nissan","subaru","shelby","chevy","honda","dodge","mazda","lexus","haval","tesla","acura","volvo","ford","audi","lada","mini","jeep","fiat","bmw","vaz","kia","gaz","uaz","vw","rr"}
+function carImg.aliasKey(name)
+    local key=carImg.normKey(name)
+    for _,brand in ipairs(carImg.brands) do
+        if key:sub(1,#brand+1)==brand..' ' then key=key:sub(#brand+2);break end
     end
-    if n>0 then carImg.byName=mapped end
-    return n
+    key=key:gsub('^lc%s*(%d+)','land cruiser %1')
+    return key:gsub('[%s%p]','')
 end
-
-function carImg.loadVehiclesMap(force)
-    if carImg.mapLoading then return end
-    if carImg.mapAttempted and not force then return end
-    carImg.mapAttempted=true
-    carImg.mapLoading = true
-    if doesFileExist(carImg.mapFile) and not force then
-        local f = io.open(carImg.mapFile, 'r')
-        if f then
-            local raw = f:read('*a')
-            f:close()
-            if carImg.ingestVehiclesJson(raw) > 0 then
-                carImg.mapReady = true
-            end
-        end
-    end
-    httpRequestAsync('GET',
-        'https://api.arztools.tech/tools/arizona/vehicles.json',
-        '',
-        { ['User-Agent'] = 'Mozilla/5.0 (compatible; AutoABarz)', ['Accept'] = 'application/json' },
-        function(body, err)
-            carImg.mapLoading = false
-            body = tostring(body or '')
-            if err or #body < 200 then return end
-            if carImg.ingestVehiclesJson(body) <= 0 then return end
-            carImg.mapReady = true
-            pcall(function()
-                local f = io.open(carImg.mapFile, 'w')
-                if f then f:write(body) f:close() end
-            end)
-        end,
-        25)
-end
-
--- Возвращает img_id (для CDN), отобрамое имя, model_id
-function carImg.resolveModelId(model)
+-- Same certificate title can refer to different generations. Checked legacy
+-- images are plain vehicle renders rather than newer certificate-card thumbnails.
+carImg.checkedPhotos={
+    ['corvette c3']=1936,['chevrolet corvette c3']=1936,
+    ['corvette c8']=1515,['chevrolet corvette c8']=1515,
+}
+function carImg.descriptionModel(description,label)
+    local model=description:match('для получения транспорта,%s*{[%x]+}([^{}\r\n]+){[%x]+}')
+    if not model then return end
     model=normalizeName(model)
-    if model=='' then return end
-    local hit=carImg.byName[model:lower()]
-    if hit then
-        if not hit.ambiguous then return hit.img_id,hit.name,hit.model_id end
-        return
+    if model=='' or #model>160 or model:find('[%c]') then return end
+    local titleKey,modelKey=carImg.normKey(label),carImg.normKey(model)
+    -- Descriptions occasionally contain a copied name from another car. Do not
+    -- associate that image without a common vehicle-specific token.
+    for _,tag in ipairs({'lp','fbi','police','taxi','pirate','delimobil','mansory','brabus','ambulance'}) do
+        if titleKey:match('%f[%w]'..tag..'%f[%W]') and not modelKey:match('%f[%w]'..tag..'%f[%W]') then return end
     end
-    -- Only harmless brand spelling aliases; never discard trim/chassis words.
-    local key,best=carImg.normKey(model),nil
-    for _,row in pairs(carImg.byName) do
-        if row.key==key then
-            if row.ambiguous or (best and best.img_id~=row.img_id) then return end
-            best=row
+    if carImg.aliasKey(label)~=carImg.aliasKey(model) then
+        local function words(name)
+            local key=carImg.normKey(name)
+            for _,brand in ipairs(carImg.brands) do
+                if key:sub(1,#brand+1)==brand..' ' then key=key:sub(#brand+2);break end
+            end
+            local tokens={}
+            local ignored={sport=true,amg=true,model=true,edition=true,custom=true}
+            for token in key:gmatch('%w+') do
+                if #token>=3 and not ignored[token] then tokens[token]=true end
+            end
+            return tokens
         end
+        local tokens,other=words(label),words(model)
+        local common=false
+        for token in pairs(tokens) do if other[token] then common=true;break end end
+        local family,short=carImg.aliasKey(label),carImg.aliasKey(model)
+        -- The description can shorten a full trim name (e.g. "E 63 S AMG"
+        -- to "E63"). Accept only the same prefix, never another model number.
+        if #short>=3 and family:sub(1,#short)==short then common=true end
+        if not common then return end
     end
-    if best then return best.img_id,best.name,best.model_id end
+    return model
 end
-
-function carImg.cdnUrl(imgId, mirror)
-    imgId = tonumber(imgId)
-    if not imgId then return nil end
-    mirror = tonumber(mirror) or 1
-    local base = carImg.cdn[mirror] or carImg.cdn[1]
-    return base .. tostring(imgId) .. '.png'
-end
-
-function carImg.cachePathById(imgId)
-    return carImg.officialDir .. '\\' .. tostring(imgId) .. '.png'
-end
-
-function carImg.tryCdn(name,imgId,mirror)
-    imgId,mirror=tonumber(imgId),tonumber(mirror) or 1
-    local slot=carImg.ensureSlot(name)
-    if not imgId then slot.status='fail'; slot.msg='Точная модель не найдена'; return end
-    local dest=carImg.cachePathById(imgId)
-    if doesFileExist(dest) then
-        carImg.releaseSlot(slot)
-        slot.path,slot.status,slot.msg,slot.img_id=dest,'ready','',imgId
-        return
-    end
-    slot.status,slot.msg,slot.img_id='loading','Загрузка фото Arizona…',imgId
-    carImg.dlFail=function()
-        if mirror<#carImg.cdn then carImg.tryCdn(name,imgId,mirror+1); return end
-        slot.status,slot.msg='fail','Фото этой модели пока недоступно'
-    end
-    carImg.startFileDownload(name,carImg.cdnUrl(imgId,mirror),dest)
-end
-
-function carImg.onDownloadFail(name)
-    local fail = carImg.dlFail
-    carImg.dlFail = nil
-    carImg.dl = nil
-    if type(fail) == 'function' then
-        pcall(fail)
-        return
-    end
-    local slot = carImg.ensureSlot(name)
-    slot.status = 'fail'
-    slot.msg = 'не скачалась'
-end
-
-function carImg.startFileDownload(name, url, dest)
-    if type(downloadUrlToFile) ~= 'function' then
-        httpRequestAsync('GET', url, '', {
-            ['User-Agent'] = 'AutoABarz/car-preview',
-            ['Accept'] = 'image/png,image/*,*/*',
-        }, function(body, err)
-            local slot = carImg.ensureSlot(name)
-            if err or type(body) ~= 'string' or #body < 800 then
-                carImg.onDownloadFail(name)
-                return
+function carImg.resolveIcon(model)
+    local icons=scanState.tuningImages
+    if not icons.aliases or not icons.metadata then icons.openArchive() end
+    if not icons.metadata then return nil,'Игровой архив недоступен' end
+    if not carImg.archiveIds then
+        local mapped,ranks,described,descriptionRanks={},{},{},{}
+        -- Some item titles begin with a Latin C instead of Cyrillic С.
+        for _,prefix in ipairs({'Сертификат ','Cертификат ','сертификат ','cертификат ','Сертификат: ','Cертификат: '}) do
+        local from=1
+        while true do
+            local at=icons.metadata:find(prefix,from,true)
+            if not at then break end
+            from=at+#prefix
+            if at>=7 then
+                local length=icons.u16(icons.metadata,at-2)
+                local image=icons.u16(icons.metadata,at-4)
+                local item=icons.u16(icons.metadata,at-6)
+                if length>#prefix and length<=200 and at+length-1<=#icons.metadata
+                    and icons.entries[tostring(image)] then
+                    local label=icons.metadata:sub(at,at+length-1)
+                    if not label:find('[%c]') then
+                        local name=label:sub(#prefix+1):gsub('^на транспорт:%s*',''):gsub('^на транспорт%s+','')
+                        local key=carImg.normKey(name)
+                        -- Older variants often contain the plain car photo, while
+                        -- reissues contain the certificate card. Prefer the first record.
+                        if not ranks[key] or item<ranks[key] then mapped[key],ranks[key]=image,item end
+                        local descriptionAt=at+length
+                        if descriptionAt+1<=#icons.metadata then
+                            local size=icons.u16(icons.metadata,descriptionAt)
+                            if size>0 and size<=16384 and descriptionAt+size+1<=#icons.metadata then
+                                local description=icons.metadata:sub(descriptionAt+2,descriptionAt+size+1)
+                                local vehicle=carImg.descriptionModel(description,name)
+                                if vehicle then
+                                    local vehicleKey=carImg.normKey(vehicle)
+                                    if not descriptionRanks[vehicleKey] or item<descriptionRanks[vehicleKey] then
+                                        described[vehicleKey],descriptionRanks[vehicleKey]=image,item
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
             end
-            local b1, b2, b3, b4 = body:byte(1, 4)
-            local isPng = b1 == 137 and b2 == 80 and b3 == 78 and b4 == 71 -- PNG
-            local isJpg = b1 == 0xFF and b2 == 0xD8
-            if not isPng and not isJpg then
-                pcall(os.remove, dest)
-                carImg.onDownloadFail(name)
-                return
-            end
-            pcall(function()
-                local f = io.open(dest, 'wb')
-                if f then f:write(body) f:close() end
-            end)
-            carImg.dlFail = nil
-            if doesFileExist(dest) then
-                slot.path = dest
-                slot.status = 'ready'
-                slot.msg = ''
-            else
-                carImg.onDownloadFail(name)
-                return
-            end
-            carImg.dl = nil
-        end, 30)
-        carImg.dl = { name = name, path = dest, via = 'http' }
-        return
-    end
-    local ml = require('moonloader')
-    local ds = ml and ml.download_status
-    carImg.dl = {
-        name = name,
-        path = dest,
-        via = 'ml',
-        done = false,
-        ok = false,
-        t0 = os.clock(),
-    }
-    local job = carImg.dl
-    pcall(downloadUrlToFile, url, dest, function(_, status)
-        if not ds then return end
-        if status == ds.STATUS_ENDDOWNLOADDATA or status == ds.STATUSEX_ENDDOWNLOAD then
-            job.done = true
-            job.ok = true
         end
-    end)
+        end
+        local short={}
+        for name,image in pairs(mapped) do
+            local key=carImg.aliasKey(name)
+            if short[key]==nil then short[key]=image
+            elseif short[key]~=image then short[key]=false end
+        end
+        local checked={}
+        for from,to in pairs(carImg.nameAliases) do checked[carImg.normKey(from)]=carImg.normKey(to) end
+        local descriptionShort={}
+        for name,image in pairs(described) do
+            local key=carImg.aliasKey(name)
+            if descriptionShort[key]==nil then descriptionShort[key]=image
+            elseif descriptionShort[key]~=image then descriptionShort[key]=false end
+        end
+        carImg.checkedAliases=checked
+        carImg.archiveDescriptions,carImg.archiveDescriptionAliases=described,descriptionShort
+        carImg.archiveIds,carImg.archiveAliases=mapped,short
+    end
+    local key=carImg.normKey(model)
+    local id=carImg.checkedPhotos[key]
+    if id and not icons.entries[tostring(id)] then id=nil end
+    id=id or carImg.archiveDescriptions[key] or carImg.archiveIds[key]
+    if not id then
+        local alias=carImg.checkedAliases[key]
+        if alias then id=carImg.archiveIds[alias] end
+    end
+    if not id then id=carImg.archiveDescriptionAliases[carImg.aliasKey(model)] or carImg.archiveAliases[carImg.aliasKey(model)] end
+    return id or nil,id and nil or 'Фото этой модели не сопоставлено в игровом архиве'
 end
-
 function carImg.request(name)
-    name = normalizeName(name)
-    if name == '' then return end
-    carImg.activeName = name
-    local slot = carImg.ensureSlot(name)
-    if carImg.dl and carImg.dl.name~=name then
-        carImg.pending=name
-        return
-    end
-    carImg.loadVehiclesMap(false)
-
-    if slot.tex and slot.status == 'ok' then return end
-    if slot.status == 'loading' or slot.status == 'ready' then return end
-
-    local imgId, matched, mid = carImg.resolveModelId(name)
-    slot.img_id = imgId
-    slot.model_id = mid
-    slot.matched = matched
-
-    -- ручной файл по имени
-    local key = carImg.safeKey(name)
-    for _, ext in ipairs({ '.jpg', '.jpeg', '.png', '.bmp' }) do
-        local p = carImg.customDir .. '\\' .. key .. ext
-        if doesFileExist(p) then
-            carImg.releaseSlot(slot)
-            slot.path = p
-            slot.status = 'ready'
-            slot.msg = ''
-            return
-        end
-    end
-
-    -- кэш по id с CDN
-    if imgId then
-        local byId = carImg.cachePathById(imgId)
-        if doesFileExist(byId) then
-            carImg.releaseSlot(slot)
-            slot.path = byId
-            slot.status = 'ready'
-            slot.msg = ''
-            return
-        end
-    end
-
-    if not imgId then
-        if carImg.mapLoading then
-            slot.status = 'loading'
-            slot.msg = 'карта машин…'
-            carImg.pending = name
-            return
-        end
-        slot.status = 'fail'
-        slot.msg = 'Точная модель не найдена'
-        return
-    end
-
-    slot.status = 'loading'
-    slot.msg = 'CDN Arizona…'
-    carImg.tryCdn(name, imgId, 1)
+    name=normalizeName(name)
+    if name=='' then return end
+    carImg.activeName=name
+    local slot=carImg.ensureSlot(name)
+    if slot.tex and slot.status=='ok' then return end
+    if slot.status=='loading' or (slot.status=='fail' and slot.attempts>=2) then return end
+    slot.status,slot.msg='loading','Загрузка фото…'
 end
-
 function carImg.pump()
-    if carImg.pending and not carImg.dl and (carImg.mapReady or not carImg.mapLoading) then
-        local n = carImg.pending
-        carImg.pending = nil
-        local slot = carImg.slots[n]
-        if slot and not slot.tex then
-            slot.status = 'idle'
-            if carImg.activeName == n then
-                carImg.request(n)
+    local name=carImg.activeName
+    local slot=name and carImg.slots[name]
+    if not slot or slot.status~='loading' then return end
+    slot.attempts=slot.attempts+1
+    local ok,why=pcall(function()
+        -- Optional custom photos remain untouched if they cannot be decoded.
+        local key=carImg.safeKey(name)
+        for _,ext in ipairs({'.jpg','.jpeg','.png','.bmp'}) do
+            local path=carImg.customDir..'\\'..key..ext
+            if doesFileExist(path) then
+                local opened,texture=pcall(imgui.CreateTextureFromFile,path)
+                if opened and texture~=nil and texture~=ffi.NULL then slot.tex=texture;return end
             end
         end
+        local id,message=carImg.resolveIcon(name)
+        if not id then error(message,0) end
+        local icons=scanState.tuningImages
+        local bytes=icons.read(id)
+        if not bytes then error('Не удалось прочитать фото из архива',0) end
+        if not icons.decoder then icons.decoder=icons.makeDecoder() end
+        local image,err=icons.decoder(bytes)
+        if not image then error(err or 'Не удалось открыть фото',0) end
+        local texture=imgui.CreateTextureFromFileInMemory(ffi.cast('const char*',image),#image)
+        if texture==nil or texture==ffi.NULL then error('Не удалось создать фото',0) end
+        slot.tex,slot.iconId=texture,id
+    end)
+    if ok and slot.tex then
+        slot.status,slot.msg='ok',''
+    else
+        slot.status,slot.msg='fail',tostring(why or 'Фото недоступно')
+        if slot.attempts<2 then slot.status='loading' end
     end
-
-    local dl = carImg.dl
-    if dl and dl.via == 'ml' then
-        if dl.done or (os.clock() - (dl.t0 or 0)) > 45 then
-            local slot = carImg.ensureSlot(dl.name)
-            if dl.ok and doesFileExist(dl.path) then
-                local f = io.open(dl.path, 'rb')
-                local head = f and f:read(8) or ''
-                if f then f:close() end
-                local isPng = head:sub(1, 4) == '\137PNG'
-                local isJpg = head:byte(1) == 0xFF and head:byte(2) == 0xD8
-                if not isPng and not isJpg then
-                    pcall(os.remove, dl.path)
-                    carImg.onDownloadFail(dl.name)
-                else
-                    carImg.dlFail = nil
-                    slot.path = dl.path
-                    slot.status = 'ready'
-                    slot.msg = ''
-                    carImg.dl = nil
-                end
-            else
-                pcall(os.remove, dl.path)
-                carImg.onDownloadFail(dl.name)
-            end
+    -- Keep only a small set of decoded photos; archive data is never extracted.
+    local count=0
+    for _ in pairs(carImg.slots) do count=count+1 end
+    while count>24 do
+        local oldest
+        for key,row in pairs(carImg.slots) do
+            if key~=name and (not oldest or (row.used or 0)<(carImg.slots[oldest].used or 0)) then oldest=key end
         end
-    end
-
-    if carImg.activeName then
-        local slot = carImg.slots[carImg.activeName]
-        if slot and slot.status == 'ready' and slot.path ~= '' and not slot.tex then
-            if doesFileExist(slot.path) then
-                local ok, tex = pcall(imgui.CreateTextureFromFile, slot.path)
-                if ok and tex then
-                    slot.tex = tex
-                    slot.status = 'ok'
-                    slot.msg = ''
-                else
-                    slot.status = 'fail'
-                    slot.msg = 'не открылась'
-                end
-            else
-                slot.status = 'fail'
-                slot.msg = 'файл пропал'
-            end
-        end
+        if not oldest then break end
+        carImg.slots[oldest]=nil;count=count-1
     end
 end
 
@@ -4692,14 +4896,10 @@ function carImg.drawPreview(name, maxW, scale, compact, thumbnail)
     if name == '' then return end
     if carImg.activeName ~= name then
         carImg.request(name)
-    elseif carImg.slots[name] and carImg.slots[name].status == 'idle' then
+    elseif carImg.slots[name] and carImg.slots[name].status=='idle' then
         carImg.request(name)
     end
-    local slot = carImg.ensureSlot(name)
-    if slot.img_id == nil and carImg.mapReady then
-        local imgId, matched, mid = carImg.resolveModelId(name)
-        slot.img_id, slot.matched, slot.model_id = imgId, matched, mid
-    end
+    local slot=carImg.ensureSlot(name)
     maxW = tonumber(maxW) or 280
     local h = math.floor(maxW * 0.62)
     if slot.tex and slot.status == 'ok' then
@@ -4719,14 +4919,14 @@ function carImg.drawPreview(name, maxW, scale, compact, thumbnail)
         if thumbnail then msg = slot.status == 'fail' and 'Нет фото' or 'Загрузка…' end
         imgui.SetCursorPos(imgui.ImVec2(12 * scale, h / 2 - 8 * scale))
         imgui.TextDisabled(msg)
+        if slot.status=='fail' and imgui.SmallButton('Повторить##carPhoto') then
+            slot.attempts=0
+            slot.status='idle'
+            carImg.request(name)
+        end
         imgui.EndChild()
     end
     if compact then return end
-    if slot.img_id then
-        imgui.TextDisabled(('CDN id  %d'):format(slot.img_id))
-    elseif slot.model_id then
-        imgui.TextDisabled(('model  %d'):format(slot.model_id))
-    end
 end
 
 function carImg.drawThumbnail(name,width,scale)
@@ -4739,11 +4939,6 @@ function carImg.drawThumbnail(name,width,scale)
         imgui.Image(slot.tex,imgui.ImVec2(240*scale,math.floor(240*0.62)*scale))
         imgui.EndTooltip()
     end
-end
-
-scanState.isHtmlHead = function(s)
-    s = tostring(s or ''):gsub('^%s+', ''):sub(1, 96):lower()
-    return s:sub(1, 9) == '<!doctype' or s:sub(1, 5) == '<html'
 end
 
 local shareState = { busy = false, lastUrl = '', msg = '' }
@@ -4902,7 +5097,11 @@ local function ingestNtfyLine(line)
     if cid ~= '' and cid == chatState.cid then
         local okOwn, own = safeDecodeJson(msg)
         local row = okOwn and chatState.outgoing[tostring(own.messageId or '')]
-        if row then row.delivery = 'sent'; row.error = nil end
+        if row then
+            row.delivery='sent';row.error=nil
+            chatState.setMessageTime(row,obj.time)
+            row.authorBadge = obj.authorBadge == 'wrench' and 'wrench' or nil
+        end
         return
     end
     local okPayload, payload = safeDecodeJson(msg)
@@ -4927,11 +5126,11 @@ local function ingestNtfyLine(line)
         if text == '' or text:lower():find('file', 1, true) then
             text = 'База цен'
         end
-        pushScriptChat(nick ~= '' and nick or 'ABarz', text, false, shareUrl)
+        pushScriptChat(nick ~= '' and nick or 'ABarz', text, false, shareUrl,obj.time,okPayload and payload.uid,obj.authorBadge)
         return
     end
     if text == '' then return end
-    pushScriptChat(nick, text, false)
+    pushScriptChat(nick,text,false,nil,obj.time,okPayload and payload.uid,obj.authorBadge)
 end
 
 local function onPollResult(body, err, code, request)
@@ -5008,7 +5207,7 @@ function scanState.publicationError(err,code)
     return tostring(err or code or '?')
 end
 
-local function chatSendHttp(nick, text, onDone, messageId)
+local function chatSendHttp(nick, text, onDone, messageId, uid)
     local topic = refreshChatRoom()
     if not topic or topic == '' then if onDone then onDone('Нет подключения к серверу',0) end; return end
     local cid = ensureChatCid()
@@ -5016,7 +5215,7 @@ local function chatSendHttp(nick, text, onDone, messageId)
         chatState.sendSeq = chatState.sendSeq + 1
         messageId = cid..':'..tostring(chatState.sendSeq)
     end
-    local payload = encodeJson({v=2,cid=cid,nick=nick,text=text,messageId=messageId})
+    local payload = encodeJson({v=2,cid=cid,nick=nick,text=text,messageId=messageId,uid=chatState.validUid(uid)})
     httpRequestAsync('PUT','https://abarz.internal/'..topic,payload,{
         ['User-Agent']='ABarz/1.7.2', ['Content-Type']='text/plain; charset=utf-8',
         ['Title']=chatState.truncate(nick,64),
@@ -5025,21 +5224,24 @@ local function chatSendHttp(nick, text, onDone, messageId)
         if not err and not scanState.verifyNtfyAck(body,topic,payload) then
             err='Сервис не подтвердил отправку сообщения'
         end
-        if onDone then onDone(err,code) end
+        local ok,ack=safeDecodeJson(body or '')
+        if onDone then onDone(err,code,ok and ack.time,not err and ok and ack.authorBadge) end
     end)
 end
 
 function chatState.sendRow(row)
     if not chatOn[0] or row.serverKey ~= chatState.serverKey then return end
     row.delivery, row.error = 'sending', nil
-    chatSendHttp(row.nick,row.text,function(err,code)
+    chatSendHttp(row.nick,row.text,function(err,code,timestamp,authorBadge)
         if err then
             if row.delivery ~= 'sent' then row.delivery, row.error = 'failed',tostring(err) end
             if code == 429 and row.serverKey == chatState.serverKey then chatState.pollMs = 45000 end
         else
             row.delivery, row.error = 'sent',nil
+            chatState.setMessageTime(row,timestamp)
+            row.authorBadge = authorBadge == 'wrench' and 'wrench' or nil
         end
-    end,row.messageId)
+    end,row.messageId,row.uid)
 end
 
 local function startChatPoller()
@@ -5125,7 +5327,7 @@ local function sendScriptChat(raw)
     local nick = myNickname()
     chatState.sendSeq = chatState.sendSeq + 1
     local messageId = ensureChatCid()..':'..tostring(chatState.sendSeq)
-    local row = pushScriptChat(nick,raw,true)
+    local row = pushScriptChat(nick,raw,true,nil,nil,chatState.localUid())
     row.messageId, row.serverKey = messageId,chatState.serverKey
     chatState.outgoing[messageId] = row
     chatState.sendRow(row)
@@ -5181,7 +5383,7 @@ local function startSharePrices()
                 if m.shareUrl == url then already = true break end
             end
             if not already then
-                pushScriptChat(nick ~= '' and nick or myNickname(), 'База цен', true, url)
+                pushScriptChat(nick ~= '' and nick or myNickname(), 'База цен', true, url,ok and obj.time,chatState.localUid(),ok and obj.authorBadge)
             end
             chat(('База в чате (%d машин). Скачать — кнопка у сообщения.'):format(n or 0))
             return
@@ -5202,6 +5404,7 @@ local function startDownloadPrices(raw)
         return
     end
     if shareState.busy then return end
+    if scanState.priceImport.pending then scanState.priceImport.open();return end
     raw = tostring(raw or ''):gsub('^%s+', ''):gsub('%s+$', '')
     if raw == '' then
         shareState.msg = 'нет ссылки'
@@ -5222,7 +5425,7 @@ local function startDownloadPrices(raw)
         ['Accept'] = 'application/json, text/plain, */*',
     }, function(res, err, code)
         shareState.busy = false
-        if err or not res or res == '' then
+        if err or not res or res == '' or tonumber(code or 200)~=200 then
             shareState.msg = 'не удалось скачать'
             local why = tostring(err or '')
             if why ~= '' and #why < 80 and not why:find('<', 1, true) then
@@ -5237,14 +5440,16 @@ local function startDownloadPrices(raw)
             shareState.msg='сервер изменился'; chat('Скачивание базы отменено: сервер изменился.','warning'); return
         end
         if not scanState.syncPrices() then shareState.msg='база сервера недоступна'; return end
-        local added, ierr = importPricesFromText(res)
-        if ierr then
-            shareState.msg = ierr
-            chat('Не удалось загрузить: ' .. ierr)
+        local imp=scanState.priceImport
+        local ok,plan,why=scanState.diag.call('scanner','import.preview',imp.preview,res)
+        if not ok or not plan then
+            shareState.msg=why or 'не удалось разобрать базу'
+            chat('Импорт отменён: '..shareState.msg,'error')
             return
         end
-        shareState.msg = ('загружено: %d'):format(added)
-        chat(('База скачана: %d машин'):format(added))
+        imp.pending=plan
+        shareState.msg='Ожидает подтверждения'
+        imp.open()
     end, 60)
 end
 
@@ -5252,7 +5457,7 @@ end
 -- UI  (во вложенной функции: в чанке Lua 5.1 максимум 200 local)
 ---------------------------------------------------------------------------
 scanState.marketplace = {
-    enabled=true, sharing=true, ttl=300, heartbeat=60, peers={}, viewCaches={}, generation=0, sequence=0,
+    ttl=300, heartbeat=60, peers={}, viewCaches={}, generation=0, sequence=0,
     nextSend=0, nextPoll=0, status='Ожидание подключения', visibleAt=0,pendingClears={},retired={},
     selectedServer=0,viewGeneration=0,
 }
@@ -5286,13 +5491,13 @@ function scanState.marketplace.bindView()
             currency=m.selectedServer==33 and 'VC$' or '$'}
     end
     if (m.viewCtx and m.viewCtx.key)~=(target and target.key) then
-        if m.viewCtx then m.viewCaches[m.viewCtx.room]={peers=m.peers,cursor=m.cursor,lastPoll=m.lastPoll} end
+        if m.viewCtx then m.viewCaches[m.viewCtx.room]={peers=m.peers,lastPoll=m.lastPoll,limited=m.limited} end
         local cached=target and m.viewCaches[target.room]
         m.viewGeneration=m.viewGeneration+1
-        m.peers,m.cursor=cached and cached.peers or {},cached and cached.cursor or nil
+        m.peers=cached and cached.peers or {}
         m.pollBusy,m.nextPoll,m.pollBlockedUntil=false,0,0
         m.pollUrgent,m.lastPoll,m.pollFailures=true,cached and cached.lastPoll or nil,0
-        m.pollError=nil
+        m.pollError,m.loadingPage,m.limited=nil,nil,cached and cached.limited or false
         m.status=target and 'Подключение к каталогу' or 'Ожидание подключения'
         m.viewCtx=target
     end
@@ -5456,12 +5661,13 @@ end
 
 function scanState.marketplace.tuning.eval(js)
     if not scanState.marketplace.tuning.available() then return false end
-    return pcall(arz.eval,js,0)
+    local ok,result=pcall(arz.eval,js,0)
+    return ok and result~=false
 end
 
-function scanState.marketplace.tuning.internalDialog(id,title,text,style)
+function scanState.marketplace.tuning.internalDialog(id,text)
     -- Quality is captured passively; it never owns or replays sale dialogs.
-    scanState.marketplace.quality.dialog(id,text)
+    scanState.marketplace.quality.dialog(text)
     return false
 end
 
@@ -5490,7 +5696,9 @@ function scanState.marketplace.tuning.saleResponse(id,button,listitem,input)
     end
     if t.sale and tonumber(id)==t.sale.id then return false end
     local confirm=t.confirm
-    if not confirm or tonumber(id)~=confirm.id or not t.available() then return end
+    if not confirm or tonumber(id)~=confirm.id then return end
+    t.confirm=nil
+    if not t.available() or type(sampSendDialogResponse)~='function' then return end
     local ctx=scanState.marketplace.context()
     if not ctx or ctx.key~=confirm.context or scanState.marketplace.currentVehicle()~=confirm.vehicle then return end
     t.sale={id=confirm.id,button=button,listitem=listitem,input=input or '',finger=confirm.finger,
@@ -5503,12 +5711,25 @@ function scanState.marketplace.tuning.finishSale(resume,reason)
     local sale=t.sale
     if not sale then return end
     t.sale,t.pending,t.confirm,t.stage=nil,nil,nil,nil
-    local ctx=scanState.marketplace.context()
-    if sale.opened and ctx and ctx.key==sale.context then
+    -- Программная отправка ответа может пройти без onSendDialogResponse.
+    local dialog=scanState.currentDialog
+    if dialog and dialog.id==sale.id and dialog.finger==sale.finger then
+        scanState.currentDialog=nil
+        passportJob.at=0
+    end
+    if resume and not sale.received then
+        local key=sale.room..'/'..sale.vehicle
+        t.cache[key]=nil
+        t.attempted[key]=true
+    end
+    scanState.diag.call('marketplace','tuning.close',function()
+        if not sale.opened then return end
+        local ctx=scanState.marketplace.context()
+        if not ctx or ctx.key~=sale.context then return end
         t.eval("window.executeEvent('event.inventory.setPlayerInventoryVisible','[false]');window.executeEvent('event.setActiveView','[null]');if(window.cef&&window.cef.SendMessage){window.cef.SendMessage('onActiveViewChanged|null',0);}")
         t.inventoryVisible=false
         scanState.marketplace.quality.activeView=nil
-    end
+    end)
     if not resume then
         if reason then chat(reason,'warning') end
         return
@@ -5516,7 +5737,7 @@ function scanState.marketplace.tuning.finishSale(resume,reason)
     t.replaying=true
     local sent,err=pcall(sampSendDialogResponse,sale.id,sale.button,sale.listitem,sale.input)
     t.replaying=false
-    if not sent then chat('Не удалось продолжить выставление: '..tostring(err),'error')
+    if not sent or err==false then chat('Не удалось продолжить выставление: '..tostring(err),'error')
     elseif not sale.received then chat('Тюнинг не получен. Продолжаю выставление машины.','warning') end
 end
 
@@ -5533,6 +5754,15 @@ function scanState.marketplace.tuning.pumpSale()
         t.finishSale(false,'Считывание тюнинга отменено: машина или окно изменились. Выставьте транспорт заново.')
         return true
     end
+    local ok,done=scanState.diag.call('marketplace','tuning.read',t.readSale,sale)
+    if t.sale==sale and (not ok or done) then t.finishSale(true) end
+    return true
+end
+
+function scanState.marketplace.tuning.readSale(sale)
+    local m=scanState.marketplace
+    local t=m.tuning
+    if sale.failed then return true end
     if sale.phase=='queued' then
         sale.phase,sale.started,sale.deadline='opening',m.now(),m.now()+8
         t.attempted[sale.room..'/'..sale.vehicle]=true
@@ -5540,20 +5770,17 @@ function scanState.marketplace.tuning.pumpSale()
         t.stage=nil
         t.pending={id=sale.vehicle,at=m.now()}
         chat('Считываю тюнинг машины перед выставлением…')
-        if sale.opened then
-            local sent=type(sampSendChat)=='function' and pcall(sampSendChat,'/invent')
-            if not sent then t.finishSale(true); return true end
-        end
+        if sale.opened and sampSendChat('/invent')==false then return true end
     end
     if sale.received or m.now()>=sale.deadline then
-        t.finishSale(true)
+        return true
     elseif sale.phase=='opening' and t.inventoryVisible and (not sale.opened or m.now()-sale.started>=1) then
         sale.phase='reading'
         t.stage=nil
         local sent=t.eval("if(window.cef&&window.cef.SendMessage){window.cef.SendMessage('requestShowingInventory|30',0);}")
-        if not sent then t.finishSale(true) end
+        return not sent
     end
-    return true
+    return false
 end
 
 function scanState.marketplace.tuning.dialog(title,text)
@@ -5594,7 +5821,6 @@ function scanState.marketplace.tuning.cef(packet)
     if type(doc)~='table' then local ok; ok,doc=safeDecodeJson(packet.jsonText or ''); if not ok then return end end
     local event=packet.event or ''
     if event=='event.inventory.updateCharacterTab' then
-        if doc[1]=='vehicle' then m.quality.ready,m.quality.readyAt=id,m.now() end
         local stage=t.stage
         if doc[1]=='vehicle' and stage and stage.id==id and stage.room==ctx.room and m.now()-stage.at<=10
             and stage.model and stage.data.t and stage.data.v then
@@ -5640,7 +5866,7 @@ function scanState.marketplace.tuning.pump(forceId)
     forceId=forceId or t.force
     t.force=nil
     local ctx=m.ctx
-    if t.pumpSale() then return end
+    if t.sale then return end
     if not ctx then t.stage,t.pending=nil,nil; return end
     local canRequest=not scanState.active and not scanState.wantScan
         and not (type(sampIsDialogActive)=='function' and sampIsDialogActive())
@@ -5698,7 +5924,7 @@ function scanState.marketplace.quality.clean(value)
         or value.points<0 or value.points>1000000 or value.points~=math.floor(value.points) then return end
     return {name=value.name,points=value.points}
 end
-function scanState.marketplace.quality.dialog(id,text)
+function scanState.marketplace.quality.dialog(text)
     if type(text)~='string' then return false end
     local m,q=scanState.marketplace,scanState.marketplace.quality
     local body=scanState.mark.clean(text)
@@ -5957,7 +6183,6 @@ end
 -- A streamed sign belonging to this nickname is also a server listing confirmation.
 function scanState.marketplace.observeOwn(text,model,price,turbo,owner,objectId,x,y,z)
     local m=scanState.marketplace
-    if not m.enabled then return end
     local nick=pendingSell.localNick()
     if not nick or not owner or owner=='' then return end
     local clean=scanState.mark.clean(text)
@@ -6121,7 +6346,7 @@ function scanState.marketplace.fingerprint(rows)
     return table.concat(parts,'\2')
 end
 
-function scanState.marketplace.ingest(line,ctx)
+function scanState.marketplace.ingest(line,ctx,peers)
     local m=scanState.marketplace
     local active=m.viewCtx or m.ctx
     if not ctx or not active or ctx.key~=active.key then return false end
@@ -6131,7 +6356,8 @@ function scanState.marketplace.ingest(line,ctx)
         or #event.message>(scanState.cloud.url and 16000 or 4000) then return false end
     local at=tonumber(event.time)
     local now=m.now()
-    if not at or at~=at or at>now+60 or at+m.ttl<=now then return false end
+    if not at or at~=at or at>now+60 then return false end
+    if at+m.ttl<=now then return true end
     local good,p=safeDecodeJson(event.message)
     if not good or p.v~=1 or p.r~=ctx.room or p.c~=ctx.currency or type(p.s)~='string'
         or #p.s<8 or #p.s>160 or type(p.n)~='string' or #p.n<1 or #p.n>64
@@ -6139,7 +6365,7 @@ function scanState.marketplace.ingest(line,ctx)
         or type(p.b)~='number' or p.b<=0 or p.b>at+60 or p.b~=math.floor(p.b)
         or type(p.q)~='number' or p.q<1 or p.q>1000000000 or p.q~=math.floor(p.q)
         or type(p.l)~='table' or #p.l>32 then return false end
-    local previous=m.peers[p.s]
+    local previous=peers[p.s]
     if previous and p.q<=previous.sequence then return false end
     local rows,seen={},{}
     for key in pairs(p.l) do if type(key)~='number' or key<1 or key~=math.floor(key) then return false end end
@@ -6156,20 +6382,18 @@ function scanState.marketplace.ingest(line,ctx)
             turboKnown=row.tk==true or row.t==true,mileage=mileage,updated=at,expires=at+m.ttl,
             tuning=m.tuning.clean(row.u),tuningOmitted=row.ut==true,quality=m.quality.clean(row.qa)}
     end
-    if not previous then
-        local count=0
-        for _ in pairs(m.peers) do count=count+1 end
-        if count>=2048 then return false end
-    end
     local publisher=scanState.cloud.url and type(p.d)=='string' and #p.d==36 and p.d or nil
     local generation=publisher and type(p.g)=='number' and p.g>0 and p.g==math.floor(p.g) and p.g or 0
-    m.peers[p.s]={sequence=p.q,expires=at+m.ttl,rows=rows,seller=p.n,started=p.b,updated=at,publisher=publisher,generation=generation}
+    peers[p.s]={sequence=p.q,expires=at+m.ttl,rows=rows,seller=p.n,started=p.b,updated=at,publisher=publisher,generation=generation}
     return true
 end
 
 function scanState.marketplace.prune()
     local m=scanState.marketplace
-    for session,peer in pairs(m.peers) do if peer.expires<=m.now() then m.peers[session]=nil end end
+    local now=m.now()
+    if m.prunedAt==now and m.prunedPeers==m.peers then return end
+    m.prunedAt,m.prunedPeers=now,m.peers
+    for session,peer in pairs(m.peers) do if peer.expires<=now then m.peers[session]=nil end end
 end
 
 function scanState.marketplace.publish(rows,closing)
@@ -6209,6 +6433,7 @@ function scanState.marketplace.publish(rows,closing)
                 m.status=tonumber(code)==429 and scanState.publicationError(err or reply,code)
                     or ('Не удалось обновить объявления: '..tostring(err or code or '?'))
                 m.publishStatus=m.status
+                scanState.diag.note('marketplace','publish',tonumber(code) and tonumber(code)>=300 and ('HTTP '..tonumber(code)) or 'network or invalid reply')
                 m.publishError=m.status
                 return
             end
@@ -6228,7 +6453,7 @@ function scanState.marketplace.close()
     if m.ctx and (m.hadPublished or m.sendBusy) then m.publish({},true) end
     m.generation=m.generation+1
     m.ctx,m.session,m.sendBusy,m.pollBusy=nil,nil,false,false
-    m.peers,m.cursor={},nil
+    m.peers={}
     m.viewCaches={}
     m.tuning.cache,m.tuning.attempted,m.tuning.stage,m.tuning.pending,m.tuning.sale,m.tuning.confirm={},{},nil,nil,nil,nil
     m.viewCtx=nil
@@ -6241,7 +6466,7 @@ end
 
 function scanState.marketplace.bind()
     local m=scanState.marketplace
-    local ctx=m.enabled and m.context() or nil
+    local ctx=m.context()
     if m.ctx and (not ctx or ctx.key~=m.ctx.key) then m.close() end
     if ctx and not m.ctx then
         m.generation=m.generation+1
@@ -6261,59 +6486,80 @@ function scanState.marketplace.poll()
     if not ctx or m.pollBusy or m.now()<(m.pollBlockedUntil or 0) then return end
     local generation=m.viewGeneration
     m.pollBusy=true
-    local cursor=m.cursor or '5m'
-    m.request('GET','https://abarz.internal/'..ctx.topic..'/json?poll=1&since='..cursor,'',{
-        ['User-Agent']='ABarz-market/1',['Accept']='application/x-ndjson'},
-        function(body,err,code)
-            if generation~=m.viewGeneration or (m.viewCtx or m.ctx)~=ctx then return end
-            m.pollBusy=false
-            local now=m.now()
-            local function retry(detail,rateLimited)
-                m.pollFailures=math.min(5,(m.pollFailures or 0)+1)
-                local delay=rateLimited and 120 or math.min(15,3*2^(m.pollFailures-1))
-                m.pollBlockedUntil=now+delay
-                m.nextPoll=m.pollBlockedUntil
-                m.pollError=detail
-                m.status=detail
-            end
-            if err or not body or tonumber(code or 200)>=300 then
-                retry('Не удалось загрузить каталог. '..tostring(err or code or 'Нет ответа'),tonumber(code)==429)
-                return
-            end
-            if #body>8000000 then
-                retry('Ответ каталога слишком большой')
-                return
-            end
-            local oldPeers,oldCursor=m.peers,m.cursor
-            local snapshot=scanState.cloud.url~=nil
-            if snapshot then m.peers={} end
-            local count,accepted,rejected=0,0,0
-            for line in body:gmatch('[^\r\n]+') do
-                count=count+1
-                if count>5000 then break end
-                local ok,event=false,nil
-                if #line<=(snapshot and 64000 or 16000) then ok,event=safeDecodeJson(line) end
-                if m.ingest(line,ctx) then
-                    accepted=accepted+1
-                    if ok and type(event.id)=='string' and event.id:match('^[%w_%-]+$') and #event.id<=100 then
-                        m.cursor=event.id
-                    end
-                else
-                    rejected=rejected+1
+    local staged,total,bytes,after={},0,0,''
+    m.loadingPage=1
+    local function current()
+        return generation==m.viewGeneration and (m.viewCtx or m.ctx)==ctx
+    end
+    local function retry(detail,code)
+        m.pollBusy,m.loadingPage=false,nil
+        m.pollFailures=math.min(5,(m.pollFailures or 0)+1)
+        local delay=tonumber(code)==429 and 120 or math.min(15,3*2^(m.pollFailures-1))
+        m.pollBlockedUntil=m.now()+delay
+        m.nextPoll=m.pollBlockedUntil
+        scanState.diag.note('marketplace','poll',tonumber(code) and tonumber(code)>=300 and ('HTTP '..tonumber(code)) or 'network or invalid page')
+        m.pollError=detail
+        m.status=detail
+    end
+    local requestPage
+    local function receive(body,err,code,nextKey)
+        if err or type(body)~='string' or tonumber(code or 200)~=200 then
+            return retry('Ошибка загрузки каталога. Повторю автоматически.',code)
+        end
+        bytes=bytes+#body
+        if #body>8000000 or bytes>32000000 then return retry('Превышен размер каталога.') end
+        if after~='' and nextKey==nil then return retry('API не подтвердил продолжение каталога.') end
+        if nextKey~=nil and nextKey~='' and (type(nextKey)~='string' or #nextKey~=36
+            or not nextKey:match('^[a-f0-9%-]+$') or nextKey<=after) then
+            return retry('Некорректный указатель страницы.')
+        end
+        local count=0
+        for line in body:gmatch('[^\r\n]+') do
+            count,total=count+1,total+1
+            if count>200 or total>5000 then return retry('Превышен лимит записей каталога.') end
+            if not m.ingest(line,ctx,staged) then return retry('Страница каталога повреждена. Сохранены предыдущие данные.') end
+        end
+        if count==0 and #body>0 then return retry('Пустой ответ каталога.') end
+        if nextKey and nextKey~='' then
+            if count~=200 or total>=5000 then return retry('Неполная страница или слишком большой каталог.') end
+            after=nextKey
+            m.loadingPage=m.loadingPage+1
+            m.pollUrgent=true
+            return requestPage()
+        end
+        -- Legacy servers only return the 200 newest devices. Carry older visible
+        -- sellers until expiry, but never resurrect a seller that sent an empty list.
+        local limited=nextKey==nil and count==200
+        if limited then
+            local seen={}
+            for _,peer in pairs(staged) do seen[peer.publisher or peer.seller]=true end
+            for key,peer in pairs(m.peers) do
+                if peer.expires>m.now() and not staged[key] and not seen[peer.publisher or peer.seller] then
+                    staged[key]=peer
                 end
             end
-            if snapshot and count>0 and accepted==0 then
-                m.peers,m.cursor=oldPeers,oldCursor
-                retry('Каталог прислал записи, которые не удалось прочитать. Повторяю загрузку.')
-                return
-            end
-            m.pollFailures,m.pollBlockedUntil=0,0
-            m.lastPoll=now
-            m.nextPoll=now+180
-            m.pollError=snapshot and rejected>0 and 'Часть записей каталога пропущена.' or nil
-            m.status='Каталог обновлён'
-            m.prune()
-        end,12)
+        end
+        m.peers=staged
+        m.pollBusy,m.loadingPage=false,nil
+        m.pollFailures,m.pollBlockedUntil=0,0
+        m.lastPoll=m.now()
+        m.nextPoll=m.lastPoll+180
+        m.pollError=nil
+        m.limited=limited
+        m.status='Каталог обновлён'
+        m.prune()
+    end
+    requestPage=function()
+        m.request('GET','https://abarz.internal/'..ctx.topic..'/json?poll=1&since=5m&after='..after,'',{
+            ['User-Agent']='ABarz-market/1',['Accept']='application/x-ndjson'},
+            function(...)
+                if not current() then return end
+                if not scanState.diag.call('marketplace','page.receive',receive,...) then
+                    retry('Не удалось обработать страницу каталога.')
+                end
+            end,12)
+    end
+    if not scanState.diag.call('marketplace','page.request',requestPage) then retry('Не удалось запросить каталог.') end
 end
 
 function scanState.marketplace.rows(filter,minimum,maximum,onlyTT,ownOnly)
@@ -6356,19 +6602,6 @@ function scanState.marketplace.rows(filter,minimum,maximum,onlyTT,ownOnly)
         return a.key<b.key
     end)
     return result
-end
-
-function scanState.marketplace.modelOffers(selected)
-    local stats={count=0,others=0}
-    for _,row in ipairs(scanState.marketplace.rows('')) do
-        if row.currency==selected.currency and pendingSell.sameModel(row.model,selected.model) then
-            stats.count=stats.count+1
-            if row.key~=selected.key then stats.others=stats.others+1 end
-            stats.minimum=math.min(stats.minimum or row.price,row.price)
-            stats.maximum=math.max(stats.maximum or row.price,row.price)
-        end
-    end
-    return stats
 end
 
 function scanState.marketplace.modelAverage(model,view)
@@ -6418,25 +6651,17 @@ function scanState.marketplace.modelAverage(model,view)
         info=match and cache.prices[match]
         average=info and cleanPriceNum(info.price)
     end
-    if not average or not info then return end
-    local result={price=average,days=0,sales=0,countDays=0}
-    for _,day in ipairs(type(info.days)=='table' and info.days or {}) do
-        if type(day)=='table' and cleanPriceNum(day.price) then
-            result.days=result.days+1
-            local count=tonumber(day.count)
-            if count and count==count and count>=0 and count<1000000000 and count==math.floor(count) then
-                result.sales=result.sales+count; result.countDays=result.countDays+1
-            end
-            local date=normalizeDate(day.date or '')
-            if date:match('^%d%d%d%d%-%d%d%-%d%d$') and (not result.date or date>result.date) then result.date=date end
-        end
-    end
-    return result
+    if not info then return end
+    local stats=scanState.priceHistory(info.days)
+    average=stats.reference or average
+    if not average or average<=0 then return end
+    local last=stats.points[#stats.points]
+    return {price=average,days=#stats.points,sales=stats.sales,countDays=stats.countDays,
+        weighted=stats.weighted,date=last and last.date}
 end
 
 function scanState.marketplace.pump()
     local m=scanState.marketplace
-    m.sharing=true
     m.bind()
     local view=m.bindView()
     if not m.ctx then
@@ -6475,7 +6700,6 @@ function scanState.marketplace.pump()
     end
     if m.now()-(m.visibleAt or 0)<=2 and m.now()>=m.nextPoll then m.poll() end
 end
-
 
 
 local win = new.bool(false)
@@ -6709,49 +6933,95 @@ function scanState.tuningPrices.vehicleDialog(id,style,title,text)
     local view=scanState.marketplace.context()
     if not view then return end
     local estimate=scanState.tuningPrices.estimate(tuning,view)
-    local pricesByKey={}
-    for _,row in ipairs(estimate.rows) do pricesByKey[row.key]=row.price end
+    local pricesByKey=estimate.byKey
     lines[1]=lines[1]..'\t{ffcc66}Средняя цена'
     for _,item in ipairs(items) do
         local line=lines[item.line]
         local name,amount=line:match('^([^\t]*)\t([^\t]*)')
-        local price=pricesByKey[item.key]
+        local row=pricesByKey[item.key]
+        local price=row and row.price
+        local label=price and fmtMoney(price,view.currency) or 'нет цены'
+        if row and row.automatic then
+            local date,current=scanState.tuningPrices.priceDate(row.captured)
+            if date and not current then label=label..' · за '..date end
+        end
         lines[item.line]=(name or line)..'\t'..(amount or '')..'\t{A8D5A2}'
-            ..(price and fmtMoney(price,view.currency) or 'нет цены')
+            ..label
     end
     return d(table.concat(lines,'\n'))
 end
+function scanState.tuningPrices.priceDate(at)
+    if type(at)~='number' or at~=at or at<1 or at>os.time()+60 then return end
+    local format=os.date('%Y',at)==os.date('%Y',os.time()) and '%d.%m' or '%d.%m.%Y'
+    return os.date(format,at),os.date('%Y-%m-%d',at)==os.date('%Y-%m-%d',os.time())
+end
 function scanState.tuningPrices.marketPrices(view)
     local p=scanState.tuningPrices
-    if not p.marketCache or os.time()-p.marketCache.loaded>=15 then
-        local cache={loaded=os.time(),prices={}}
+    local now=os.time()
+    if not p.marketCache or now-p.marketCache.loaded>=15 or now<p.marketCache.loaded then
+        local cache={loaded=now,prices={}}
+        local path=DATA_DIR..'\\tuning-prices-vc.json'
+        local function readJson(filename)
+            local f=io.open(filename,'rb')
+            if not f then return end
+            local raw=f:read(2000001);f:close()
+            if type(raw)~='string' or #raw>2000000 then return end
+            local ok,data=safeDecodeJson(raw)
+            if ok and type(data)=='table' then return data end
+        end
+        -- Keep a durable median and its original capture time for each known item.
         for _,suffix in ipairs({'','.bak'}) do
-            local f=io.open(DATA_DIR..'\\arzmarket-vc.json'..suffix,'rb')
-            if f then
-                local raw=f:read(2000001); f:close()
-                local ok,data=false,nil
-                if type(raw)=='string' and #raw<=2000000 then ok,data=safeDecodeJson(raw) end
-                if ok and type(data)=='table' and data.version==1 and type(data.rows)=='table'
-                    and type(data.captured)=='number' and data.captured<=os.time()+60 and os.time()-data.captured<=1800 then
-                    local grouped={}
-                    for _,row in ipairs(data.rows) do
-                        if type(row)=='table' and type(row.item)=='string' and cleanPriceNum(row.price)
-                            and type(row.at)=='number' and row.at<=os.time()+60 and os.time()-row.at<=86400 then
-                            local id=row.item:match('^(%d+)$')
-                            local name=id and scanState.marketplace.tuning.itemName(id) or row.item
+            local data=readJson(path..suffix)
+            if data and data.version==1 and type(data.prices)=='table' then
+                local count=0
+                for name,row in pairs(data.prices) do
+                    if type(name)=='string' and #name>0 and #name<200 and type(row)=='table'
+                        and cleanPriceNum(row.price) and type(row.count)=='number' and row.count>=1 and row.count<=10000
+                        and scanState.tuningPrices.priceDate(row.captured) then
+                        cache.prices[name]={price=row.price,count=row.count,captured=row.captured}
+                        count=count+1
+                        if count>=10000 then break end
+                    end
+                end
+                if count>0 then break end
+            end
+        end
+        local changed=false
+        for _,suffix in ipairs({'','.bak'}) do
+            local data=readJson(DATA_DIR..'\\arzmarket-vc.json'..suffix)
+            if data and data.version==1 and type(data.rows)=='table'
+                and scanState.tuningPrices.priceDate(data.captured) then
+                local grouped={}
+                for i,row in ipairs(data.rows) do
+                    if i>10000 then break end
+                    if type(row)=='table' and type(row.item)=='string' and #row.item>0 and #row.item<200
+                        and cleanPriceNum(row.price) and type(row.at)=='number'
+                        and row.at<=data.captured+60 and data.captured-row.at<=86400 then
+                        local id=row.item:match('^(%d+)$')
+                        local name=id and scanState.marketplace.tuning.itemName(id) or row.item
+                        if name then
                             grouped[name]=grouped[name] or {}
                             table.insert(grouped[name],row.price)
                         end
                     end
-                    for name,values in pairs(grouped) do
+                end
+                for name,values in pairs(grouped) do
+                    local previous=cache.prices[name]
+                    if not previous or data.captured>previous.captured then
                         table.sort(values)
                         local n=#values
-                        cache.prices[name]={price=(values[math.floor((n+1)/2)]+values[math.floor(n/2)+1])/2,count=n}
+                        cache.prices[name]={price=(values[math.floor((n+1)/2)]+values[math.floor(n/2)+1])/2,
+                            count=n,captured=data.captured}
+                        changed=true
                     end
-                    cache.captured=data.captured
-                    break
                 end
+                if next(grouped) then break end
             end
+        end
+        for _,row in pairs(cache.prices) do cache.captured=math.max(cache.captured or 0,row.captured) end
+        if changed then
+            ensureDir(DATA_DIR)
+            scanState.writeJsonFile(path,{version=1,prices=cache.prices})
         end
         p.marketCache=cache
     end
@@ -6761,7 +7031,7 @@ function scanState.tuningPrices.store(view)
     local p=scanState.tuningPrices
     local host,port=tostring(view and view.room or ''):match('^([^:]+):(%d+)$')
     local identity=host and scanState.pricesIdentity(host,port)
-    if not identity then return nil,'Сервер не выбран' end
+    if not identity then return end
     if p.stores[identity.room] then return p.stores[identity.room] end
     local filename=identity.path:match('([^\\]+)$')
     local store={room=identity.room,path=DATA_DIR..'\\tuning-prices\\'..filename,prices={}}
@@ -6777,54 +7047,34 @@ function scanState.tuningPrices.store(view)
                         store.prices[key]=value
                     end
                 end
-                store.error=nil
                 break
             end
-            store.error='Файл цен повреждён. Проверьте '..store.path
         end
     end
     p.stores[identity.room]=store
     return store
 end
 function scanState.tuningPrices.estimate(tuning,view)
-    local store,err=scanState.tuningPrices.store(view)
+    local store=scanState.tuningPrices.store(view)
     local market,factor=scanState.tuningPrices.marketPrices(view)
-    local result={rows={},total=0,count=0,known=0,error=err or (store and store.error)}
-    local indexed={}
+    local result={byKey={}}
     for _,group in ipairs({'t','v','p','m','n'}) do
         for _,name in ipairs(type(tuning)=='table' and tuning[group] or {}) do
             local key=group..':'..name
-            local row=indexed[key]
-            if not row then
-                row={key=key,name=name,group=group,count=0,price=store and store.prices[key]}
-                if not row.price and market.prices[name] then
-                    row.price=math.floor(market.prices[name].price*factor)
-                    row.automatic=true; row.offers=market.prices[name].count
+            if not result.byKey[key] then
+                local row={price=store and store.prices[key]}
+                local offer=market.prices[name]
+                if not row.price and offer then
+                    row.price=math.floor(offer.price*factor)
+                    row.automatic=true
+                    row.captured=offer.captured or market.captured
+                    if row.captured then result.captured=math.min(result.captured or row.captured,row.captured) end
                 end
-                indexed[key]=row; result.rows[#result.rows+1]=row
+                result.byKey[key]=row
             end
-            row.count=row.count+1; result.count=result.count+1
-            if row.price then result.total=result.total+row.price; result.known=result.known+1 end
         end
     end
-    result.captured=market.captured
-    result.factor=factor
     return result
-end
-function scanState.tuningPrices.set(view,key,value)
-    local store,err=scanState.tuningPrices.store(view)
-    if not store or store.error then return false,err or store.error end
-    if type(key)~='string' or #key>200 or not key:match('^[tvpmn]:.+') then return false,'Выберите деталь' end
-    local price=value~=nil and cleanPriceNum(value) or nil
-    if value~=nil and not price then return false,'Введите целую цену больше нуля, например 1500000' end
-    local updated={}
-    for k,v in pairs(store.prices) do updated[k]=v end
-    updated[key]=price
-    ensureDir(DATA_DIR); ensureDir(DATA_DIR..'\\tuning-prices')
-    local ok,why=scanState.writeJsonFile(store.path,{version=1,server=store.room,prices=updated})
-    if not ok then return false,'Не удалось сохранить цены: '..tostring(why) end
-    store.prices=updated
-    return true
 end
 
 scanState.tuningImages={slots={},resolved={},tick=0,budget=0}
@@ -6850,7 +7100,8 @@ function scanState.tuningImages.entryOffset(file,entry)
 end
 function scanState.tuningImages.openArchive()
     local icons=scanState.tuningImages
-    icons.aliases,icons.entries={},{}
+    if icons.archiveFile then icons.archiveFile:close();icons.archiveFile=nil end
+    icons.aliases,icons.entries,icons.metadata={},{},nil
     local f=io.open(getWorkingDirectory()..'\\..\\arizona\\items.zip','rb')
     if not f then return end
     local ok=pcall(function()
@@ -6898,8 +7149,8 @@ function scanState.tuningImages.openArchive()
             end
         end
     end)
-    f:close()
-    if not ok then icons.entries={} end
+    if ok and icons.metadata then icons.archiveFile=f
+    else f:close();icons.entries={} end
 end
 function scanState.tuningImages.iconId(id,name)
     local icons=scanState.tuningImages
@@ -6956,15 +7207,21 @@ function scanState.tuningImages.read(id)
     local entry=icons.entries and icons.entries[tostring(id)]
     if type(entry)~='table' or type(entry.size)~='number' or entry.size<12 or entry.size>262144
         or entry.size~=math.floor(entry.size) then return end
-    local f=io.open(getWorkingDirectory()..'\\..\\arizona\\items.zip','rb')
+    local f=icons.archiveFile
     if not f then return end
-    if icons.archiveSize and f:seek('end')~=icons.archiveSize then f:close();return end
+    if icons.archiveSize and f:seek('end')~=icons.archiveSize then return end
     local offset=entry.offset or icons.entryOffset(f,entry)
-    if not offset then f:close();return end
+    if not offset then return end
     f:seek('set',offset)
-    local bytes=f:read(entry.size);f:close()
+    local bytes=f:read(entry.size)
     if type(bytes)=='string' and #bytes==entry.size and bytes:sub(1,4)=='RIFF' and bytes:sub(9,12)=='WEBP' then return bytes end
 end
+addEventHandler('onScriptTerminate',function(script)
+    if script==thisScript() and scanState.tuningImages.archiveFile then
+        scanState.tuningImages.archiveFile:close()
+        scanState.tuningImages.archiveFile=nil
+    end
+end)
 function scanState.tuningImages.makeDecoder()
 -- Decode a local inventory image with Windows WIC; return a 32-bit TGA in memory.
 local ffi=require('ffi')
@@ -7105,6 +7362,9 @@ local normalAccent = { 0.36, 0.58, 1.0 }
 local winterAccent = { 0.55, 0.76, 0.93 }
 local accentCol = normalAccent
 local PAGES = {
+    -- Command-only pages stay out of the numbered sidebar.
+    debug={id='debug',title='Диагностика'},
+    bridge={id='bridge',title='ArzMarket'},
     { id = 'base', title = 'Цены' },
     { id = 'marketplace', title = 'Маркетплейс' },
     { id = 'scan', title = 'Сканирование' },
@@ -7227,9 +7487,9 @@ local function dangerButton(label, size)
     return clicked
 end
 
-local function dealTotals()
+local function dealTotals(rows)
     local spent, earned = 0, 0
-    for _, log in ipairs(dealLogs) do
+    for _, log in ipairs(rows or dealLogs) do
         if log.action == 'buy' then spent = spent + (tonumber(log.price) or 0)
         elseif log.action == 'sell' then earned = earned + (tonumber(log.price) or 0) end
     end
@@ -7265,8 +7525,7 @@ local function chartDate(date)
     return day and (day..'.'..month..'.'..year) or date
 end
 
-local function drawPriceHistory(days, chartHeight)
-    local history=scanState.priceHistory(days)
+local function drawPriceHistory(history, chartHeight)
     local points=history.points
     if #points==0 then
         imgui.TextWrapped('Нет данных по дням. Обновите базу сканированием средних цен.')
@@ -7358,10 +7617,11 @@ local function drawCarDetails(name,info)
     local photoWidth=math.min(230,width*0.3)
     imgui.BeginChild('##carPhoto',imgui.ImVec2(photoWidth,220),false)
         carImg.drawPreview(name,photoWidth*uiScale,uiScale,true)
-        imgui.TextDisabled('Средняя за период')
-        imgui.TextColored(accent(),fmtMoney(info.price or 0))
-        local sales=history.countDays>0 and tostring(history.sales) or '—'
-        imgui.TextDisabled('Продаж за период: '..sales..(history.countDays<#history.points and ' (не все дни)' or ''))
+        imgui.TextDisabled(history.weighted and 'Ориентир по продажам' or history.daily and 'Ориентир по дням' or 'Сохранённая цена')
+        imgui.TextColored(accent(),fmtMoney(history.reference or info.price or 0))
+        if history.countDays>0 then
+            imgui.TextDisabled(('Продаж: %d · дней: %d/%d'):format(history.sales,history.countDays,#history.points))
+        end
     imgui.EndChild()
     imgui.SameLine()
     local tableWidth=width-photoWidth-10
@@ -7387,14 +7647,20 @@ local function drawCarDetails(name,info)
         if #history.points==0 then imgui.TextDisabled('Нет истории продаж.') end
     imgui.EndChild()
     spaced(0,10)
-    drawPriceHistory(info.days,224)
+    if history.daily then
+        local w=math.floor((width-32)/3)
+        metric('Средняя по дням',fmtMoney(history.daily),w)
+        imgui.SameLine()
+        metric('Средневзвешенная',history.weighted and fmtMoney(history.weighted) or '—',w)
+        imgui.SameLine()
+        metric('Медиана дневных цен',fmtMoney(history.median),w)
+    end
+    drawPriceHistory(history,172)
     if #history.points>0 then
         imgui.TextDisabled(('Изменение за период: %+.1f%%'):format(history.percent))
-        for _,point in ipairs(history.points) do
-            if point.count==nil then
-                imgui.TextWrapped('«—» — количество продаж не сохранено. Обновите базу сканированием.')
-                break
-            end
+        if not history.weighted then
+            imgui.TextWrapped(history.countDays<#history.points and 'Число продаж известно не за все дни. Используется средняя по дням.'
+                or 'За период нет продаж. Используется средняя по дням.')
         end
     end
 end
@@ -7431,8 +7697,7 @@ local function drawMarketTuning(selected,view)
     if selected.tuning then
         view=view or scanState.marketplace.viewCtx or scanState.marketplace.ctx
         local estimate=scanState.tuningPrices.estimate(selected.tuning,view)
-        local indexed={}
-        for _,row in ipairs(estimate.rows) do indexed[row.key]=row end
+        local indexed=estimate.byKey
         for _,group in ipairs({{'t','Технический'},{'v','Визуальный'},{'p','Винил'},{'m','Модификация'},{'n','Номер'}}) do
             local items=selected.tuning[group[1]]
             if items and #items>0 then
@@ -7442,6 +7707,10 @@ local function drawMarketTuning(selected,view)
                     local row=indexed[group[1]..':'..name]
                     local price=row and row.price
                     local suffix=price and (fmtMoney(price,selected.currency)..(row.automatic and '' or ' · своя цена')) or 'нет цены'
+                    if row and row.automatic then
+                        local date,current=scanState.tuningPrices.priceDate(row.captured)
+                        if date and not current then suffix=suffix..' · за '..date end
+                    end
                     imgui.TextWrapped('• '..name..' — '..suffix)
                 end
                 spaced(0,4)
@@ -7449,7 +7718,9 @@ local function drawMarketTuning(selected,view)
         end
         if count==0 then imgui.TextDisabled('В считанных разделах деталей нет')
         elseif estimate.captured then
-            imgui.TextWrapped('Чтоб обновить цены, открой /crr заново.')
+            local date,current=scanState.tuningPrices.priceDate(estimate.captured)
+            imgui.TextWrapped(current and ('Цены актуальны · '..date) or ('Цены за '..tostring(date)))
+            imgui.TextWrapped('Чтобы обновить цены, открой /crr и выбери Vice City.')
         else
             imgui.TextWrapped('Чтоб появились цены, нужно использовать Arizona Market. Если он у вас есть, откройте его 1 раз и выберите Vice City.')
         end
@@ -7485,7 +7756,8 @@ local function drawMarketplaceContent()
     imgui.SameLine()
     view=m.viewCtx
     if imgui.SmallButton('Обновить каталог') then m.refresh() end
-    if m.pollBusy or (not m.lastPoll and (m.pollFailures or 0)==0) then imgui.TextDisabled('Загружаю каталог выбранного сервера…') end
+    if m.pollBusy or (not m.lastPoll and (m.pollFailures or 0)==0) then imgui.TextDisabled(('Загружаю каталог · страница %d'):format(m.loadingPage or 1)) end
+    if m.limited then imgui.TextDisabled('API вернул 200 записей. Список может быть неполным.') end
     if m.publishError then imgui.TextWrapped(m.publishError) end
     if m.pollError then imgui.TextWrapped(m.pollError) end
     if not view then
@@ -7497,7 +7769,6 @@ local function drawMarketplaceContent()
     if navButton('Все лоты##marketScope',not marketOwn[0],104) then marketOwn[0]=false end
     imgui.SameLine()
     if navButton('Мои##marketScope',marketOwn[0],76) then marketOwn[0]=true end
-    local rows=m.rows('',nil,nil,false,marketOwn[0])
     imgui.SameLine(math.max(260,toolbarWidth-185))
     imgui.SetNextItemWidth(185)
     local sorts={'Сначала дешевле','Сначала дороже','Свежие объявления'}
@@ -7507,11 +7778,33 @@ local function drawMarketplaceContent()
         end
         imgui.EndCombo()
     end
-    if marketSort[0]==1 then table.sort(rows,function(a,b) return a.price>b.price end)
-    elseif marketSort[0]==2 then table.sort(rows,function(a,b) return a.updated>b.updated end) end
+    local cache=m.display
+    local sort,own=marketSort[0],marketOwn[0]
+    if not cache or cache.view~=view or cache.sort~=sort or cache.own~=own
+        or cache.peers~=m.peers or cache.at~=m.now() then
+        local rows=m.rows('',nil,nil,false,own)
+        if sort==1 then table.sort(rows,function(a,b) if a.price==b.price then return a.key<b.key end;return a.price>b.price end)
+        elseif sort==2 then table.sort(rows,function(a,b) if a.updated==b.updated then return a.key<b.key end;return a.updated>b.updated end) end
+        if not cache or cache.view~=view or cache.sort~=sort or cache.own~=own then
+            m.displayPage,m.scrollList,marketSelected=1,true,nil
+        end
+        cache={view=view,sort=sort,own=own,peers=m.peers,at=m.now(),rows=rows}
+        m.display=cache
+    end
+    local rows=cache.rows
+    local pages=math.max(1,math.ceil(#rows/50))
+    m.displayPage=math.min(m.displayPage or 1,pages)
+    if pages>1 then
+        if imgui.SmallButton('<##marketPage') and m.displayPage>1 then m.displayPage=m.displayPage-1;m.scrollList=true end
+        imgui.SameLine()
+        imgui.TextDisabled(('Стр. %d / %d'):format(m.displayPage,pages))
+        imgui.SameLine()
+        if imgui.SmallButton('>##marketPage') and m.displayPage<pages then m.displayPage=m.displayPage+1;m.scrollList=true end
+    end
+    local first,last=(m.displayPage-1)*50+1,math.min(#rows,m.displayPage*50)
     local selected
-    for _,row in ipairs(rows) do if row.key==marketSelected then selected=row; break end end
-    selected=selected or rows[1]
+    for i=first,last do if rows[i].key==marketSelected then selected=rows[i];break end end
+    selected=selected or rows[first]
     marketSelected=selected and selected.key or nil
     spaced(0,8)
     local height=math.max(180,imgui.GetContentRegionAvail().y-30)
@@ -7520,7 +7813,9 @@ local function drawMarketplaceContent()
         imgui.SetCursorPos(imgui.ImVec2(14,10))
         imgui.TextDisabled(('Объявления · %d'):format(#rows))
         spaced(0,4)
-        for _,row in ipairs(rows) do
+        if m.scrollList then imgui.SetScrollY(0);m.scrollList=nil end
+        for i=first,last do
+            local row=rows[i]
             imgui.PushIDStr(row.key)
             local active=marketSelected==row.key
             local titleLines=math.min(3,math.max(1,math.ceil(imgui.CalcTextSize(row.model).x/(listWidth-32))))
@@ -7566,7 +7861,7 @@ local function drawMarketplaceContent()
             marketValue('Цена лота',fmtMoney(selected.price,selected.currency)..' + '
                 ..fmtMoney(commission,selected.currency)..' (Комиссия)',accent(),1.20)
             if average then
-                marketValue('Средняя сервера',fmtMoney(average.price,selected.currency))
+                marketValue(average.weighted and 'По продажам' or average.days>0 and 'По дням' or 'Цена из базы',fmtMoney(average.price,selected.currency))
                 local delta=selected.price-average.price
                 local percent=math.abs(delta)/average.price*100
                 local color=delta<0 and imgui.ImVec4(0.45,0.85,0.55,1)
@@ -7575,7 +7870,7 @@ local function drawMarketplaceContent()
                     (('%s на %s (%.1f%%)'):format(delta<0 and 'Дешевле' or 'Дороже',fmtMoney(math.abs(delta),selected.currency),percent))
                 marketValue('К средней цене',comparison,color,0.96)
                 if average.countDays>0 then
-                    marketValue('Продажи',('%d за %d дней%s'):format(average.sales,average.days,
+                    marketValue('Продажи',('%d за %d дней%s'):format(average.sales,average.countDays,
                         average.countDays<average.days and ' · неполные данные' or ''))
                 end
                 if average.date then marketValue('Данные на',chartDate(average.date)) end
@@ -7669,7 +7964,51 @@ local function drawChatPage()
     imgui.TextDisabled('Клавиши чата и мыши: Настройки → Клавиши.')
 end
 
+function scanState.priceImport.open()
+    page,baseTab,baseDetailsOpen=1,2,false
+    win[0]=true
+end
+
+function scanState.priceImport.draw(plan)
+    local imp=scanState.priceImport
+    sectionTitle('Проверка базы · '..plan.store.room)
+    imgui.Text(('Новые модели: %d    Дополнены: %d    Добавлено дат: %d'):format(plan.new,#plan.changes-plan.new,plan.days))
+    imgui.TextDisabled(('Без изменений: %d    Некорректных моделей: %d'):format(plan.same,plan.invalid))
+    imgui.TextWrapped('При совпадении дат остаются свои цены. Хранятся последние 30 дат по каждой модели.')
+    imgui.TextDisabled('Модель')
+    imgui.SameLine(260);imgui.TextDisabled('Сейчас')
+    imgui.SameLine(430);imgui.TextDisabled('После импорта')
+    imgui.BeginChild('##import_preview',imgui.ImVec2(-1,WIN_H-360),true)
+    for _,change in ipairs(plan.changes) do
+        imgui.Text(change.name)
+        imgui.SameLine(260)
+        imgui.TextDisabled(change.old and fmtMoney(change.old) or 'Новая')
+        imgui.SameLine(430)
+        imgui.Text(fmtMoney(change.car.price))
+        imgui.SameLine(620)
+        imgui.TextDisabled('+'..change.days)
+    end
+    if #plan.changes==0 then imgui.TextDisabled('Нет новых данных для импорта.') end
+    imgui.EndChild()
+    spaced(0,6)
+    if actionButton('Отмена',imgui.ImVec2(130,32)) then
+        imp.pending=nil;shareState.msg='Импорт отменён';return
+    end
+    if #plan.changes>0 then
+        imgui.SameLine()
+        if scanState.active or plan.revision~=imp.revision then
+            imgui.TextDisabled('Цены меняются. Отмени импорт и скачай базу после сканирования.')
+        elseif actionButton('Применить изменения',imgui.ImVec2(240,32)) then
+            local ok,done,msg=scanState.diag.call('scanner','import.apply',imp.apply,plan)
+            imp.pending=nil
+            shareState.msg=msg or 'Ошибка импорта. Открой /abdebug.'
+            chat(shareState.msg,ok and done and 'success' or 'error')
+        end
+    end
+end
+
 local function drawBase()
+    if scanState.priceImport.pending then scanState.priceImport.draw(scanState.priceImport.pending);return end
     if scanState.isViceCity() then
         sectionTitle('Лоты Vice City')
         imgui.TextWrapped('Системных средних цен здесь нет. Ниже — найденные таблички продажи, а не история совершённых сделок.')
@@ -7754,7 +8093,10 @@ local function drawBase()
         imgui.SameLine(leftW*0.60)
         imgui.TextDisabled('Дней в базе')
         imgui.SameLine(leftW*0.77)
-        imgui.TextDisabled('Средняя цена')
+        imgui.TextDisabled('Ориентир (?)')
+        if imgui.IsItemHovered() then
+            imgui.SetTooltip('Средняя с учётом числа продаж. Если данных о продажах не хватает, используется средняя по дням.\nБез истории показывается сохранённая цена.')
+        end
         imgui.Separator()
         if #rows == 0 then
             imgui.TextDisabled(#priceList==0 and 'Пока пусто — сначала скан' or 'По этому названию машины не найдены')
@@ -7831,6 +8173,42 @@ local function drawScan()
     imgui.SliderInt('##wp', waitPageMs, 0, 40)
 end
 
+function scanState.diag.open(args)
+    page=tostring(args or ''):lower():match('^%s*arzmarket%s*$') and 'bridge' or 'debug'
+    scanState.marketBridge.confirm=nil
+    scanState.marketBridge.status=nil
+    scanState.bindWait=nil
+    win[0]=true
+end
+
+function scanState.diag.draw()
+    local d,h,m=scanState.diag,scanState.history,scanState.marketplace
+    local pending=0
+    for _ in pairs(h.pending) do pending=pending+1 end
+    local market=m.pollError and 'ошибка загрузки' or m.pollBusy and 'загрузка' or
+        m.lastPoll and ('обновлён '..os.date('%H:%M:%S',m.lastPoll)) or 'ещё не загружен'
+    sectionTitle('Диагностика · текущий запуск')
+    imgui.Text('Сканер: '..(scanState.active and 'работает' or 'ожидание')..'   ·   Моделей: '..#priceList..
+        (scanState.pricesDirty and '   ·   есть несохранённые цены' or ''))
+    imgui.Text('Сделки: '..(h.blocked and 'запись заблокирована' or h.profile and 'профиль выбран' or 'ожидание персонажа')..
+        '   ·   Повторных записей в очереди: '..pending)
+    imgui.Text('Каталог: '..market..'   ·   Мои объявления: '..(m.publishError and 'ошибка' or m.sendBusy and 'отправка' or m.hadPublished and 'опубликованы' or 'нет публикаций'))
+    imgui.Text('Чат: '..(chatOn[0] and 'включён' or 'выключен')..'   ·   Запросов в очереди API: '..#(scanState.cloud.queue or {}))
+    imgui.Text('arizona-events: '..(ok_arz and 'OK' or 'нет')..'   ·   CEF: '..(ok_cef and 'OK' or 'нет'))
+    spaced(0,6)
+    if actionButton('Проверить API',imgui.ImVec2(190,30)) then scanState.diag.call('errors','api.check',scanState.cloud.checkConnection) end
+    imgui.SameLine()
+    imgui.Text('API: '..(scanState.cloud.checking and 'проверка...' or not scanState.cloud.url and 'не настроен' or d.health or 'не проверялся'))
+    imgui.TextDisabled('Зафиксировано ошибок: '..d.total)
+    spaced(0,6)
+    imgui.TextDisabled('Локальные журналы: moonloader\\config\\abarz\\logs')
+    if next(d.failed) then imgui.TextWrapped('Ошибка записи журнала. События остаются в памяти.') end
+    if d.total==0 then imgui.TextDisabled('С начала запуска ошибок не зафиксировано.') end
+    for _,item in ipairs(d.recent) do
+        imgui.TextWrapped(('%s   %s   %s   ×%d'):format(os.date('%H:%M:%S',item.time),item.component,item.kind,item.count))
+    end
+end
+
 local function drawSettings()
     settingsTab = tabs('settings', {'Интерфейс', 'Клавиши'}, settingsTab)
     if settingsTab == 1 then
@@ -7874,13 +8252,74 @@ local function drawSettings()
         if imgui.SmallButton(scanState.bindWait == 'mouse' and '...' or 'Сменить##bms') then
             scanState.bindWait = 'mouse'
         end
-
-
     end
 end
 
+function scanState.diag.drawBridge()
+    local b=scanState.marketBridge
+    sectionTitle('ArzMarket 3.57 · цены деталей Vice City')
+    if not b.status then b.refresh() end
+    imgui.TextWrapped(b.status)
+    spaced(0,8)
+    imgui.TextWrapped('ABarz меняет файл ArzMarket только по подтверждению. При подключении оригинал сохраняется в ArzMarket/abarz-bridge. При отключении он возвращается на место.')
+    spaced(0,8)
+    if b.confirm and imgui.GetTime()<b.untilTime then
+        imgui.TextWrapped(b.confirm=='install' and 'Установить загрузчик вместо оригинала?' or 'Вернуть оригинальный файл ArzMarket и отключить мост?')
+        if actionButton('Отмена',imgui.ImVec2(150,32)) then b.confirm=nil end
+        imgui.SameLine()
+        if dangerButton('Подтвердить',imgui.ImVec2(175,32)) and b.confirm then
+            local op=b.confirm
+            b.confirm=nil
+            b.apply(op)
+        end
+    else
+        b.confirm=nil
+        if b.action then
+            if actionButton(b.action=='install' and 'Подключить' or 'Отключить',imgui.ImVec2(150,32)) then
+                b.confirm,b.untilTime=b.action,imgui.GetTime()+10
+            end
+            imgui.SameLine()
+        end
+        if actionButton('Проверить файлы',imgui.ImVec2(190,32)) then b.refresh() end
+    end
+    if b.notice then spaced(0,8);imgui.TextWrapped(b.notice) end
+end
+
+function scanState.history.serverName(profile)
+    if profile.vice then return 'Vice City' end
+    local host=scanState.canonicalServerHost(profile.room)
+    for _,server in ipairs(scanState.servers) do
+        if host==server[3] then return server[1] end
+    end
+    return 'Текущий сервер'
+end
+
+function scanState.history.modelLabel(name,width)
+    local text=tostring(name or ''):gsub('[%c]',' ')
+    if imgui.CalcTextSize(text).x<=width then return text end
+    local lo,hi=0,#text
+    while lo<hi do
+        local mid=math.ceil((lo+hi)/2)
+        if imgui.CalcTextSize(chatState.truncate(text,mid)..'…').x<=width then lo=mid else hi=mid-1 end
+    end
+    return chatState.truncate(text,lo)..'…',text
+end
+
+function scanState.history.resetForm()
+    dealModelBuf[0],dealPriceBuf[0],dealSearchBuf[0]=0,0,0
+    dealsTab=1
+end
+
 local function drawDeals()
+    local h=scanState.history
+    if not h.ready() then
+        imgui.TextDisabled(h.blocked and 'Не удалось прочитать журнал. Запись отключена.' or 'Ожидание подключения и имени персонажа...')
+        return
+    end
     dealsTab = tabs('deals', {'История', 'Мои лоты', 'Добавить сделку'}, dealsTab)
+    if dealsTab~=1 then
+        h.confirm=nil
+    end
     local unresolved = 0
     for _, entry in ipairs(pendingSell.confirmations) do
         if entry.state == 'unresolved' then unresolved = unresolved + 1 end
@@ -8021,32 +8460,47 @@ local function drawDeals()
 
         return
     end
-    sectionTitle('История сделок')
-    local spent, earned = dealTotals()
-    metric('Сделок', tostring(#dealLogs), 130)
+    local rows=dealLogs
+    local width=imgui.GetContentRegionAvail().x
+    imgui.TextColored(accent(),h.serverName(h.profile))
+    imgui.Separator()
+    if not h.totals then h.totals={dealTotals(rows)} end
+    local spent,earned=h.totals[1],h.totals[2]
+    local first,last,pages=h.range(#rows)
+    metric('Сделок',tostring(#rows),width*0.20)
     imgui.SameLine()
-    metric('Потрачено', fmtMoney(spent), 170)
+    metric('Потрачено',fmtMoney(spent),width*0.36)
     imgui.SameLine()
-    metric('Получено', fmtMoney(earned), 170)
-    spaced(0, 6)
-    imgui.BeginChild('##deals', imgui.ImVec2(-1, WIN_H - 310), true)
-        if #dealLogs == 0 then
+    metric('Получено',fmtMoney(earned),width*0.36)
+    local listHeight=math.max(100,imgui.GetContentRegionAvail().y-56)
+    imgui.BeginChild('##deals',imgui.ImVec2(-1,listHeight),true)
+        if h.scroll then imgui.SetScrollY(0);h.scroll=nil end
+        local w=imgui.GetContentRegionAvail().x
+        local actionX,modelX,priceX,deleteX=w*0.21,w*0.35,w*0.69,w-24
+        imgui.TextDisabled('Дата и время')
+        imgui.SameLine(actionX);imgui.TextDisabled('Сделка')
+        imgui.SameLine(modelX);imgui.TextDisabled('Автомобиль')
+        imgui.SameLine(priceX);imgui.TextDisabled('Сумма')
+        imgui.Separator()
+        if #rows == 0 then
             imgui.TextDisabled('Пока пусто')
         else
             local removeIdx
-            for i = #dealLogs, math.max(1, #dealLogs - 80), -1 do
-                local log = dealLogs[i]
+            for i = first,last,-1 do
+                local log = rows[i]
                 local tag = log.action == 'buy' and 'Купил' or 'Продал'
                 local col = log.action == 'buy' and imgui.ImVec4(0.95, 0.45, 0.45, 1) or imgui.ImVec4(0.45, 0.85, 0.55, 1)
                 imgui.PushIDInt(i)
                 imgui.TextDisabled(os.date('%d.%m %H:%M', log.time or 0))
-                imgui.SameLine(90)
-                imgui.TextColored(col, tag)
-                imgui.SameLine(150)
-                imgui.Text(tostring(log.model or ''))
-                imgui.SameLine(320)
-                imgui.TextColored(col, fmtMoney(log.price))
-                imgui.SameLine(430)
+                imgui.SameLine(actionX)
+                imgui.TextColored(col,tag)
+                imgui.SameLine(modelX)
+                local label,full=h.modelLabel(log.model,priceX-modelX-14)
+                imgui.Text(label)
+                if full and imgui.IsItemHovered() then imgui.SetTooltip(full) end
+                imgui.SameLine(priceX)
+                imgui.TextColored(col,fmtMoney(log.price))
+                imgui.SameLine(deleteX)
                 if imgui.SmallButton('x') then
                     removeIdx = i
                 end
@@ -8054,15 +8508,42 @@ local function drawDeals()
             end
             if removeIdx then
                 table.remove(dealLogs, removeIdx)
+                h.totals,h.confirm=nil,nil
                 saveDealLogs()
             end
         end
     imgui.EndChild()
     spaced(0, 6)
-    if dangerButton('Очистить сделки', imgui.ImVec2(180, 32)) then
-        dealLogs = {}
-        saveDealLogs()
-        chat('Логи сделок очищены', 'success')
+    if h.confirm and imgui.GetTime()<h.confirm then
+        if actionButton('Отмена',imgui.ImVec2(180,32)) then h.confirm=nil end
+        imgui.SameLine()
+        if dangerButton('Удалить все сделки ('..#dealLogs..')?', imgui.ImVec2(250,32)) then
+            dealLogs={}
+            h.page,h.scroll,h.confirm,h.totals=1,true,nil,nil
+            if saveDealLogs() then chat('Логи сделок очищены', 'success') end
+        end
+    else
+        h.confirm=nil
+        if #rows>0 then
+            imgui.TextDisabled(('%d–%d из %d'):format(#rows-first+1,#rows-last+1,#rows))
+        end
+        if pages>1 then
+            local start=math.max(1,math.min(h.page-2,pages-4))
+            local target=h.page
+            imgui.SameLine(width*0.22)
+            if actionButton('<##prevDeals',imgui.ImVec2(32,32)) then target=h.page-1 end
+            for number=start,math.min(start+4,pages) do
+                imgui.SameLine(0,4)
+                if navButton(tostring(number)..'##dealPage'..number,number==h.page,40) then target=number end
+            end
+            imgui.SameLine(0,4)
+            if actionButton('>##nextDeals',imgui.ImVec2(32,32)) then target=h.page+1 end
+            if target~=h.page and target>=1 and target<=pages then h.page,h.scroll=target,true end
+        end
+        if #dealLogs>0 then
+            imgui.SameLine(width-184)
+            if dangerButton('Очистить сделки',imgui.ImVec2(180,32)) then h.confirm=imgui.GetTime()+5 end
+        end
     end
 end
 
@@ -8073,6 +8554,8 @@ local PAGE_DRAW = {
     deals = drawDeals,
     chat = drawChatPage,
     settings = drawSettings,
+    debug = scanState.diag.draw,
+    bridge = scanState.diag.drawBridge,
 }
 
 scanState.forumUrl = 'https://www.blast.hk/threads/257682/#post-1695478'
@@ -8084,7 +8567,7 @@ scanState.libraryFiles = {
     {name='arizona-events/subprocess.lua',marker='return subprocess',minSize=32},
     {name='arizona-events/core.lua',marker='bad packet size',minSize=32},
     {name='arizona-events/bitstream.lua',marker='oversized string',minSize=32},
-    {name='abarz-market-bridge.lua',marker='return bridge',minSize=1000},
+    {name='abarz-market-bridge.lua',marker='return bridge',minSize=1000,preserveExisting=true},
 }
 
 function scanState.libraryStatus(text)
@@ -8148,24 +8631,22 @@ function scanState.installLibrary(entry)
     return false
 end
 
-function scanState.ensureLibraries(only)
+function scanState.ensureLibraries()
     local changed=false
     for _,entry in ipairs(scanState.libraryFiles) do
-        if not only or only[entry.name] then
-            local path=getWorkingDirectory()..'\\lib\\'..entry.name:gsub('/','\\')
-            local loaded=entry.name=='abarz-notifications.lua' and ntfy and type(ntfy.show)=='function' and type(ntfy.sale)=='function'
-            local present=loaded or scanState.libraryFileOk(path,entry)
-            if not present and entry.preserveExisting and doesFileExist(path) then
-                scanState.libraryStatus('Не удалось загрузить '..entry.name..'. Проверьте её зависимости в moonloader.log.')
-                present=true
-            end
-            if not present then
-                scanState.libraryStatus('Качаю библиотеку '..entry.name..', пожалуйста, подождите…')
-                if scanState.installLibrary(entry) then changed=true
-                else
-                    scanState.libraryStatus('Не удалось скачать '..entry.name..'. Проверьте интернет и перезагрузите скрипт.')
-                    break
-                end
+        local path=getWorkingDirectory()..'\\lib\\'..entry.name:gsub('/','\\')
+        local loaded=entry.name=='abarz-notifications.lua' and ntfy and type(ntfy.show)=='function' and type(ntfy.sale)=='function'
+        local present=loaded or scanState.libraryFileOk(path,entry)
+        if not present and entry.preserveExisting and doesFileExist(path) then
+            scanState.libraryStatus('Не удалось загрузить '..entry.name..'. Проверьте её зависимости в moonloader.log.')
+            present=true
+        end
+        if not present then
+            scanState.libraryStatus('Качаю библиотеку '..entry.name..', пожалуйста, подождите…')
+            if scanState.installLibrary(entry) then changed=true
+            else
+                scanState.libraryStatus('Не удалось скачать '..entry.name..'. Проверьте интернет и перезагрузите скрипт.')
+                break
             end
         end
     end
@@ -8175,10 +8656,6 @@ function scanState.ensureLibraries(only)
         return true
     end
     return false
-end
-
-function scanState.ensureNotifications()
-    return scanState.ensureLibraries({['abarz-notifications.lua']=true})
 end
 
 scanState.marketBridge={}
@@ -8194,38 +8671,11 @@ function scanState.marketBridge.write(path,bytes)
     local wrote,err=f:write(bytes);local closed,closeErr=f:close()
     return not not (wrote and closed),err or closeErr
 end
-function scanState.marketBridge.install()
-    local bridge=scanState.marketBridge
-    local root=getWorkingDirectory()
-    local path=root..'\\#ArzMarket[3_57].lua'
-    local original=bridge.read(path)
-    if not original then return 'missing' end
-    local marker='-- Local ABarz price bridge;'
-    if original:sub(1,#marker)==marker then
-        local name=original:match('/ArzMarket/abarz%-bridge/([%w%.%-]+%.luac)')
-        if name and bridge.read(root..'\\ArzMarket\\abarz-bridge\\'..name) then return 'ready' end
-        return 'error','Не найден сохранённый оригинал Arizona Market.'
-    end
-    if original:sub(1,3)~='\27LJ' then return 'unsupported' end
-    if not scanState.libraryFileOk(root..'\\lib\\abarz-market-bridge.lua',
-        {marker='return bridge',minSize=1000}) then return 'error','Библиотека моста ещё не скачана.' end
-    local folder=root..'\\ArzMarket\\abarz-bridge'
-    ensureDir(root..'\\ArzMarket');ensureDir(folder)
-    local name='original-3.57.luac'
-    local backup=folder..'\\'..name
-    local saved=bridge.read(backup)
-    if saved and saved~=original then
-        name=('original-3.57-%d-%d.luac'):format(os.time(),math.random(100000,999999))
-        backup=folder..'\\'..name
-        if bridge.read(backup) then return 'error','Не удалось выбрать имя резервной копии.' end
-        saved=nil
-    end
-    if not saved then
-        local ok,why=bridge.write(backup,original)
-        if not ok or bridge.read(backup)~=original then return 'error','Не удалось сохранить оригинал: '..tostring(why) end
-    end
-    local wrapper=([[-- Local ABarz price bridge; original Arizona Market bytecode is preserved.
-local path=getWorkingDirectory()..'/ArzMarket/abarz-bridge/%s'
+-- Only a verified ArzMarket 3.57 build and matching bridge may be connected.
+do
+    local b=scanState.marketBridge
+    local wrapper=[=[-- Local ABarz price bridge; original Arizona Market bytecode is preserved.
+local path=getWorkingDirectory()..'/ArzMarket/abarz-bridge/original-3.57.luac'
 local original,why=loadfile(path)
 if not original then error('ABarz bridge: '..tostring(why)) end
 local ok,bridge=pcall(dofile,getWorkingDirectory()..'/lib/abarz-market-bridge.lua')
@@ -8234,43 +8684,91 @@ if ok then
     if not installed then print('ABarz price bridge unavailable: '..tostring(reason)) end
 else print('ABarz price bridge unavailable: '..tostring(bridge)) end
 return original()
-]]):format(name)
-    if not loadstring(wrapper) then return 'error','Ошибка подготовки загрузчика моста.' end
-    local suffix=('.abarz-%d-%d'):format(os.time(),math.random(100000,999999))
-    local staged,rollback=path..suffix..'.tmp',path..suffix..'.old'
-    local wrote,why=bridge.write(staged,wrapper)
-    if not wrote or bridge.read(staged)~=wrapper then
-        pcall(os.remove,staged);return 'error','Не удалось подготовить загрузчик: '..tostring(why)
+]=]
+    local originalHash='9cc3e9020b105dd9169cf0d0414ffba8151ddeb8ef327b0fb8c793f3d824dd96'
+    local moduleHash='a10fad4e5624e5118a3e99cd0bb5f715c2bce210eab493380b8ecdb03092aa92'
+    pcall(ffi.cdef,'int __stdcall CryptHashCertificate2(const wchar_t*,unsigned long,void*,const unsigned char*,unsigned long,unsigned char*,unsigned long*);')
+    pcall(ffi.cdef,'int __stdcall MoveFileExA(const char*,const char*,unsigned long);')
+    local function hash(bytes)
+        local out,size=ffi.new('unsigned char[32]'),ffi.new('unsigned long[1]',32)
+        local alg=ffi.new('wchar_t[7]',83,72,65,50,53,54,0)
+        local crypt=ffi.load('crypt32')
+        assert(crypt.CryptHashCertificate2(alg,0,nil,bytes,#bytes,out,size)~=0 and size[0]==32)
+        local parts={}
+        for i=0,31 do parts[i+1]=('%02x'):format(out[i]) end
+        return table.concat(parts)
     end
-    if not os.rename(path,rollback) then pcall(os.remove,staged);return 'error','Не удалось заменить загрузчик Arizona Market.' end
-    if not os.rename(staged,path) then
-        os.rename(rollback,path);pcall(os.remove,staged)
-        return 'error','Не удалось установить загрузчик. Оригинал сохранён в '..backup
+    local function original(bytes)
+        return bytes and #bytes==797076 and hash(bytes)==originalHash and type(loadstring(bytes))=='function'
     end
-    pcall(os.remove,rollback)
-    return 'installed',path
-end
-function scanState.ensureMarketBridge()
-    local bridge=scanState.marketBridge
-    if bridge.checked then return end
-    bridge.checked=true
-    local ok,state,detail=pcall(bridge.install)
-    if not ok or state=='error' then
-        chat('Мост Arizona Market не подключён: '..tostring(ok and detail or state),'warning')
-        return
+    local function moduleOk(root)
+        local mod=b.read(root..'\\lib\\abarz-market-bridge.lua')
+        return mod and hash((mod:gsub('\r\n','\n')))==moduleHash
     end
-    if state~='installed' then return end
-    local reloaded=false
-    if type(script)=='table' and type(script.list)=='function' then
-        pcall(function()
-            for _,loaded in ipairs(script.list()) do
-                local path=tostring(loaded.path or ''):gsub('\\','/'):lower()
-                if path==detail:gsub('\\','/'):lower() then loaded:reload();reloaded=true;break end
+    local function inspect()
+        local root=getWorkingDirectory()
+        local file=root..'\\#ArzMarket[3_57].lua'
+        local folder=root..'\\ArzMarket\\abarz-bridge'
+        local backup=folder..'\\original-3.57.luac'
+        local current=b.read(file)
+        if not current then return nil,'Файл ArzMarket 3.57 отсутствует или недоступен.' end
+        local saved=b.read(backup)
+        local ctx={file=file,backup=backup,current=current,folder=folder,root=root}
+        if current:gsub('\r\n','\n')==wrapper then
+            if not original(saved) then return nil,'Мост установлен. Оригинал отсутствует или изменён. Автовосстановление запрещено.' end
+            ctx.next=saved
+            return 'restore',moduleOk(root) and 'Мост установлен. Оригинал проверен.' or 'Загрузчик установлен, библиотека отсутствует или изменена. Можно вернуть оригинал.',ctx
+        end
+        if not original(current) then return nil,'Неизвестная версия ArzMarket. Файл останется без изменений.' end
+        if not moduleOk(root) then return nil,'Мост отключён. Нет проверенной библиотеки abarz-market-bridge.lua.' end
+        if (saved or doesFileExist(backup)) and saved~=current then return nil,'Резервная копия отличается от оригинала. Подключение заблокировано.' end
+        ctx.next=wrapper:gsub('\n','\r\n')
+        return 'install','Мост отключён. Оригинал ArzMarket 3.57 проверен.',ctx
+    end
+    function b.refresh()
+        b.confirm=nil
+        local ok,action,status=pcall(inspect)
+        b.action=ok and action or nil
+        b.status=ok and status or 'Проверка файлов недоступна. Изменения заблокированы.'
+        if not ok then print('ABarz bridge: '..tostring(action)) end
+    end
+    local function stage(path,data,flags,guard)
+        local tmp=path..('.abarz-%d-%d.tmp'):format(os.time(),math.random(100000,999999))
+        if doesFileExist(tmp) then return false end
+        local ok,done=pcall(function()
+            if not b.write(tmp,data) or b.read(tmp)~=data or not guard() then return false end
+            return ffi.load('kernel32').MoveFileExA(tmp,path,flags)~=0
+        end)
+        if not ok or not done then os.remove(tmp);return false end
+        return b.read(path)==data
+    end
+    local function change(op)
+        local action,_,ctx=inspect()
+        if not ctx or action~=op then return false end
+        if op=='install' then
+            if not loadstring(wrapper) then return false end
+            if not doesFileExist(ctx.backup) then
+                ensureDir(ctx.root..'\\ArzMarket');ensureDir(ctx.folder)
+                if not stage(ctx.backup,ctx.current,8,function() return b.read(ctx.file)==ctx.current end) then return false end
             end
+        end
+        return stage(ctx.file,ctx.next,9,function()
+            local fresh,_,check=inspect()
+            return fresh==op and check and check.current==ctx.current and check.next==ctx.next
+                and b.read(ctx.backup)==(op=='install' and ctx.current or ctx.next)
         end)
     end
-    chat(reloaded and 'Мост Arizona Market подключён. В /crr выберите Vice City.'
-        or 'Мост Arizona Market подключён. Перезагрузите Arizona Market и выберите Vice City в /crr.')
+    function b.apply(op)
+        local ok,done=pcall(change,op)
+        b.refresh()
+        if ok and done then
+            b.notice='Файл заменён. Нажмите Ctrl + R для применения изменений в игре.'
+        else
+            b.notice='Не удалось подтвердить замену. Проверьте файлы и права записи.'
+            if not ok then print('ABarz bridge: '..tostring(done)) end
+        end
+        return ok and done or false
+    end
 end
 
 function scanState.loadArizonaEvents()
@@ -8553,6 +9051,23 @@ local function drawHeader()
     imgui.EndChild()
 end
 
+local function drawChatWrench()
+    local dl=imgui.GetWindowDrawList()
+    local p=imgui.GetCursorScreenPos()
+    local gold=u32(1,0.78,0.46,1)
+    local function point(x,y) return imgui.ImVec2(p.x+x,p.y+y) end
+    dl:AddLine(point(4,12),point(11,5),gold,2.8)
+    dl:AddCircleFilled(point(4,12),2.6,gold,10)
+    dl:AddCircleFilled(point(4,12),1,u32(0.06,0.09,0.14),8)
+    dl:AddLine(point(9,7),point(8,3),gold,2)
+    dl:AddLine(point(8,3),point(11,1),gold,2)
+    dl:AddLine(point(9,7),point(13,8),gold,2)
+    dl:AddLine(point(13,8),point(15,5),gold,2)
+    imgui.Dummy(imgui.ImVec2(17,16))
+    if imgui.IsItemHovered() then imgui.SetTooltip('UID 1652298') end
+    imgui.SameLine(0,4)
+end
+
 local function drawChatWindow(sw, sh)
     local st = imgui.GetStyle()
     st.WindowPadding = imgui.ImVec2(14, 12)
@@ -8614,7 +9129,11 @@ local function drawChatWindow(sw, sh)
                     imgui.TextColored(imgui.ImVec4(0.7, 0.7, 0.75, 1), shown)
                 else
                     local col = m.self and imgui.ImVec4(0.45, 0.85, 0.55, 1) or imgui.ImVec4(0.55, 0.75, 1.0, 1)
+                    if m.authorBadge=='wrench' then drawChatWrench() end
                     imgui.TextColored(col, ('[%s] %s:'):format(m.time, m.nick))
+                    if m.timestamp and imgui.IsItemHovered() then
+                        imgui.SetTooltip(os.date('%d.%m.%Y %H:%M:%S',m.timestamp))
+                    end
                     imgui.SameLine()
                     if hasFile then
                         imgui.Text(shown)
@@ -8708,6 +9227,7 @@ imgui.OnInitialize(function()
 end)
 
 imgui.OnFrame(function()
+    if not win[0] and type(page)=='string' then page=1 end
     return win[0] or chatOn[0] or scanState.active
 end, function(player)
     local interactive=win[0]
@@ -8780,27 +9300,37 @@ setupUi()
 
 
 function scanState.syncMarket()
-    if type(sampGetCurrentServerAddress) ~= 'function' then return end
-    local ok, ip = pcall(sampGetCurrentServerAddress)
-    if not ok or not ip or ip == '' or ip == '0.0.0.0' then return end
-    if os.clock() < (scanState.marketCheckAt or 0) then return end
-    scanState.marketCheckAt = os.clock() + 1
-    local profile = scanState.isViceCity() and 'vice' or 'arizona'
-    if not scanState.marketProfile then scanState.marketProfile=profile; return end
-    if scanState.marketProfile == profile then return end
-    saveDealLogs()
-    scanState.marketProfile = profile
+    local h=scanState.history
+    local key,server,nick=h.identity()
+    if h.profile and h.profile.key==key then return not h.blocked end
+    if not key and (not h.profile or pendingSell.inWorld()) then return end
+    if h.profile then
+        scanState.diag.call('marketplace','close',scanState.marketplace.close)
+        pendingSell.lots={}
+        saveDealLogs()
+        incomingChat,incomingPlates,incomingDlg,incomingCef={},{},{},{}
+        knownPlates,PLATES={},{}
+        scanState.active,scanState.wantScan=false,false
+        scanState.scanEpoch=(scanState.scanEpoch or 0)+1
+        passportJob.patch,passportJob.model,passportJob.at=nil,nil,0
+        local q=scanState.marketplace.quality
+        q.job,q.cache,q.requests,q.dirty=nil,{},{},nil
+    end
+    h.profile,h.blocked,h.totals=nil,nil,nil
+    h.page,h.scroll,h.confirm=1,true,nil
     pendingBuy.reset()
-    pendingSell.details = {}
-    scanState.manualConfirmation = nil
-    scanState.active, scanState.wantScan = false, false
-    passportJob.patch, passportJob.model = nil, nil
-    knownPlates, PLATES = {}, {}
-    loadDealLogs(false)
-    forgetListed()
+    dealLogs,pendingSell.lots,pendingSell.details,pendingSell.confirmations={},{},{},{}
+    pendingSell.draftModel,pendingSell.draftAt,pendingSell.draftDialogId='',nil,nil
+    pendingSell.directQuote,pendingSell.dropListed,scanState.manualConfirmation=nil,false,nil
+    if h.resetForm then h.resetForm() end
+    if not key then return end
+    h.profile=h.makeProfile(key,server,nick)
+    h.blocked=true
+    loadDealLogs('session')
+    return not h.blocked
 end
 
-local CMDS = { 'abarz', 'abscan', 'abchat', 'abprice', 'carprice', 'abnet' }
+local CMDS = { 'abarz', 'abscan', 'abchat', 'abprice', 'carprice', 'abnet', 'abdebug' }
 
 local function unregisterCmds()
     for _, name in ipairs(CMDS) do
@@ -8810,7 +9340,7 @@ end
 
 function main()
     if not scanState.acquireInstance() then
-        print('AutoABarz: duplicate script copy disabled; keep only one ABarz file in moonloader.')
+        print('ABarz: duplicate script copy disabled; keep only one ABarz file in moonloader.')
         thisScript():unload()
         return
     end
@@ -8821,18 +9351,14 @@ function main()
     loadPrices()
     -- Restore own listings only after a quick reload in the same connected game process.
     -- Disconnect handlers clear them; a fresh game/server/player identity never reuses them.
-    scanState.marketProfile = scanState.isViceCity() and 'vice' or 'arizona'
-    loadDealLogs('session')
-    pcall(scanState.loadSettings)
-    pcall(scanState.cloud.load)
+    scanState.diag.call('deals','profile',scanState.syncMarket)
+    scanState.diag.call('errors','settings.load',scanState.loadSettings)
+    scanState.diag.call('errors','api.load',scanState.cloud.load)
     scanState.startupReady=true
-    scanState.ensureMarketBridge()
-    cleanupCurrencyNames()
-    pcall(carImg.loadVehiclesMap, false)
 
     unregisterCmds()
     saleAlive = true
-    chat(('AutoABarz загружен. /abarz — в базе: %d'):format(#priceList))
+    chat(('ABarz загружен. /abarz — в базе: %d'):format(#priceList))
     if scanState.menuBindOn[0] then
         chat(('Бинд меню: %s  ·  чат: %s  (Настройки → Клавиши)'):format(
             scanState.keyName(scanState.menuVk),
@@ -8863,27 +9389,36 @@ function main()
     sampRegisterChatCommand('abprice', scanState.openPriceSearch)
     sampRegisterChatCommand('carprice', scanState.openPriceSearch)
     sampRegisterChatCommand('abnet', scanState.cloud.checkConnection)
+    sampRegisterChatCommand('abdebug', scanState.diag.open)
 
     while true do
-        pcall(scanState.syncPrices)
-        pcall(scanState.syncMarket)
+        scanState.diag.call('scanner','prices.sync',scanState.syncPrices)
+        local synced,readyOrError=scanState.diag.call('deals','profile',scanState.syncMarket)
+        scanState.diag.call('deals','history.retry',scanState.history.retry)
         if scanState.wantScan then
             scanState.wantScan = false
-            startScan()
+            if not scanState.diag.call('scanner','scan.start',startScan) then scanState.active=false end
         end
-        pcall(scanState.pumpHttpJobs)
-        pcall(scanState.cloud.pump)
-        pcall(scanState.pumpLogo)
-        pcall(drainHttpCbQueue)
-        pcall(pumpSales)
-        pcall(scanState.marketplace.pump)
-        pcall(scanState.mark.pump)
-        pcall(pumpCefDialog)
-        pcall(pumpScanFab)
-        pcall(pumpPassportOverlay)
-        pcall(carImg.pump)
-        pcall(scanState.pumpBinds)
-        pcall(function()
+        scanState.diag.call('errors','http.jobs',scanState.pumpHttpJobs)
+        scanState.diag.call('errors','api',scanState.cloud.pump)
+        scanState.diag.call('errors','logo',scanState.pumpLogo)
+        scanState.diag.call('errors','http.queue',drainHttpCbQueue)
+        -- Отложенный ответ не должен зависеть от обновления каталога.
+        local tuning=scanState.marketplace.tuning
+        if tuning.sale then
+            scanState.diag.call('marketplace','tuning.sale',tuning.pumpSale)
+        end
+        if synced and readyOrError then
+            scanState.diag.call('deals','sales',pumpSales)
+            scanState.diag.call('marketplace','market.loop',scanState.marketplace.pump)
+        end
+        scanState.diag.call('marketplace','markers',scanState.mark.pump)
+        scanState.diag.call('scanner','cef.queue',pumpCefDialog)
+        scanState.diag.call('scanner','scan.button',pumpScanFab)
+        scanState.diag.call('errors','passport',pumpPassportOverlay)
+        scanState.diag.call('errors','images',carImg.pump)
+        scanState.diag.call('errors','hotkeys',scanState.pumpBinds)
+        scanState.diag.call('scanner','prices.flush',function()
             if scanState.pricesDirty and os.clock() >= (scanState.saveAt or 0) then
                 savePrices()
             end
@@ -8897,7 +9432,7 @@ function onScriptTerminate(s)
         if scanState.marketplace.quality.escapeHeld then pcall(setVirtualKeyDown,0x1B,false) end
         if scanState.duplicateInstance then return end
         if not scanState.startupReady then pcall(scanState.releaseInstance); return end
-        pcall(scanState.marketplace.close)
+        scanState.diag.call('marketplace','close',scanState.marketplace.close)
         chatOn[0] = false
         unregisterCmds()
         stopSaleWatch()
@@ -8916,7 +9451,7 @@ function onScriptTerminate(s)
             end)
         end
         saveDealLogs()
-        pcall(scanState.saveSettings)
+        scanState.diag.call('errors','settings.save',scanState.saveSettings)
         pcall(function()
             for _, slot in pairs(carImg.slots) do
                 carImg.releaseSlot(slot)
