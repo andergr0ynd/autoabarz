@@ -5,7 +5,7 @@
 
 script_name('AutoABarz')
 script_author('pechkin')
-script_version('1.9.12')
+script_version('1.9.13')
 script_description('Автобазар Arizona: цены, продажи, сделки, автообновление GitHub')
 require 'lib.moonloader'
 local bit = require 'bit'
@@ -3362,14 +3362,35 @@ onNewSalePlate = function(key, text, minPrice, x, y, z, sampId)
         end
     end
 
-    local token = (kind == 'auction') and ('AUC/' .. model)
-        or ('%s/%s/%s'):format(model, tostring(price), turbo or '')
+    local token
+    if kind=='auction' then
+        local number=scanState.mark.clean(text):match('Аукцион №%s*(%d+)') or ''
+        token='AUC/'..number..'/'..foldName(model)
+    else
+        token=('%s/%s/%s'):format(model,tostring(price),turbo or '')
+    end
     if PLATES[key] == token then return end
     -- Пока пауза после своего лота: не запоминаем табличку, иначе она уже
     -- никогда не попадёт в чат.
     if os.clock() <= (pendingSell.muteNtfy or 0) then return end
     PLATES[key] = token
     if notifyNewSales[0] and not own then
+        if kind=='auction' then
+            -- Сервер пересоздаёт таблички и 3D-текст при обновлении ставок.
+            local now=os.clock()
+            local seen=scanState.mark.auctions
+            if not seen then seen={}; scanState.mark.auctions=seen end
+            if not seen.cleanup or now>=seen.cleanup then
+                for id,at in pairs(seen) do
+                    if id:sub(1,4)=='AUC/' and now-at>=120 then seen[id]=nil end
+                end
+                seen.cleanup=now+30
+            end
+            local previous=seen[token]
+            seen[token]=now
+            if (previous and now-previous<120) or (seen.last and now-seen.last<3) then return end
+            seen.last=now
+        end
         local okN, errN = pcall(notifyNewSale, kind, model, price, turbo)
         if not okN then
             print('ABarz notify: ' .. tostring(errN))
@@ -4054,6 +4075,7 @@ if ok_ev and ev then
         pendingBuy.reset()
         scanState.mark.objects = {}
         knownPlates, PLATES, incomingPlates = {}, {}, {}
+        scanState.mark.auctions=nil
         -- Сбросить лоты в журнале текущего персонажа до переподключения.
         scanState.diag.call('deals','disconnect',forgetListed)
         if prevLost then pcall(prevLost) end
@@ -4064,6 +4086,7 @@ if ok_ev and ev then
         pendingBuy.reset()
         scanState.mark.objects = {}
         knownPlates, PLATES, incomingPlates = {}, {}, {}
+        scanState.mark.auctions=nil
         scanState.diag.call('deals','disconnect',forgetListed)
         if prevClosed then pcall(prevClosed) end
     end
@@ -9454,6 +9477,7 @@ function scanState.syncMarket()
         saveDealLogs()
         incomingChat,incomingPlates,incomingDlg,incomingCef={},{},{},{}
         knownPlates,PLATES={},{}
+        scanState.mark.auctions=nil
         scanState.active,scanState.wantScan=false,false
         scanState.scanEpoch=(scanState.scanEpoch or 0)+1
         passportJob.patch,passportJob.model,passportJob.at=nil,nil,0
